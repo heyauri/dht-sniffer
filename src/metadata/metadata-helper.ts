@@ -18,14 +18,41 @@ export interface MetadataFetchConfig {
 
 export function fetch(target: MetadataFetchTarget, config: MetadataFetchConfig): Promise<Buffer> {
     return new Promise((resolve, reject) => {
-        // console.log('try fetching metadata', target);
-        let peer = target.peer;
-        let infoHash = target.infoHash;
-        const socket = net.createConnection(peer.port, peer.host || peer.address)
-        socket.setTimeout(config.downloadMaxTime || 30000);
+        const peer = target.peer;
+        const infoHash = target.infoHash;
+        const timeoutMs = config.downloadMaxTime || 30000;
+
+        let wire: any = null;
+        let settled = false;
+
+        const finish = (error: Error | null, metadata?: Buffer) => {
+            if (settled) return;
+            settled = true;
+            if (error) {
+                reject(error);
+            } else {
+                resolve(metadata!);
+            }
+        };
+
+        const cleanup = () => {
+            if (wire) {
+                try {
+                    wire.destroy();
+                } catch {
+                    // ignore
+                }
+                wire = null;
+            }
+            socket.destroy();
+        };
+
+        const socket = net.createConnection(peer.port, peer.host || peer.address);
+        socket.setTimeout(timeoutMs);
+
         socket.on('connect', () => {
-            const wire = new Protocol() as any;
-            socket.pipe(wire as any).pipe(socket)
+            wire = new Protocol() as any;
+            socket.pipe(wire).pipe(socket)
             // initialize the extension
             wire.use(ut_metadata)
             // all `ut_metadata` functionality can now be accessed at wire.ut_metadata
@@ -33,16 +60,14 @@ export function fetch(target: MetadataFetchTarget, config: MetadataFetchConfig):
             wire.handshake(infoHash, getRandomId());
             // 'metadata' event will fire when the metadata arrives and is verified to be correct!
             wire.ut_metadata.on('metadata', (metadata: Buffer) => {
-                console.log("metadata", metadata);
-                resolve(Buffer.from(metadata));
-                socket.end();
-                wire.destroy();
+                finish(null, Buffer.from(metadata));
+                cleanup();
             });
 
             // optionally, listen to the 'warning' event if you want to know that metadata is
             // probably not going to arrive for one of the above reasons.
             wire.ut_metadata.on('warning', (err: any) => {
-                reject(new MetadataError(
+                finish(new MetadataError(
                     `Metadata warning: ${err.message || err}`,
                     {
                         operation: 'metadata_fetch',
@@ -51,7 +76,20 @@ export function fetch(target: MetadataFetchTarget, config: MetadataFetchConfig):
                     },
                     true
                 ));
-                wire.destroy();
+                cleanup();
+            });
+
+            wire.on('error', (err: Error) => {
+                finish(new NetworkError(
+                    `Protocol error: ${err.message || err}`,
+                    {
+                        operation: 'metadata_protocol',
+                        peer: { host: peer.host, port: peer.port },
+                        infoHash: infoHash.toString('hex')
+                    },
+                    true
+                ));
+                cleanup();
             });
 
             // handle handshake
@@ -62,8 +100,7 @@ export function fetch(target: MetadataFetchTarget, config: MetadataFetchConfig):
         });
 
         socket.on('error', function (err: Error) {
-            socket.destroy();
-            reject(new NetworkError(
+            finish(new NetworkError(
                 `Socket error: ${err.message || err}`,
                 {
                     operation: 'socket_connect',
@@ -72,85 +109,112 @@ export function fetch(target: MetadataFetchTarget, config: MetadataFetchConfig):
                 },
                 true
             ));
+            cleanup();
         });
 
         socket.on('timeout', function () {
-            socket.destroy();
-            reject(new TimeoutError(
+            finish(new TimeoutError(
                 `Connection timeout to ${peer.host}:${peer.port}`,
                 {
                     operation: 'socket_connect',
                     peer: { host: peer.host, port: peer.port },
                     infoHash: infoHash.toString('hex'),
-                    timeoutMs: config.downloadMaxTime || 30000
+                    timeoutMs
                 }
             ));
+            cleanup();
         });
 
         socket.once('close', function (hadError: boolean) {
-            //ignore
-            if (hadError) {
-                reject(new NetworkError(
-                    'Socket closed with error',
-                    {
-                        operation: 'socket_close',
-                        peer: { host: peer.host, port: peer.port },
-                        infoHash: infoHash.toString('hex'),
-                        hadError: true
-                    },
-                    true
-                ));
-            }
-            // 如果socket正常关闭但没有收到metadata，不调用resolve
-            // 这会让Promise保持pending状态，最终会被timeout处理
+            // 连接正常关闭但始终没有收到元数据时必须结束 Promise，
+            // 否则会永久占用一个元数据并发槽位
+            finish(new NetworkError(
+                hadError ? 'Socket closed with error' : 'Socket closed before metadata was received',
+                {
+                    operation: 'socket_close',
+                    peer: { host: peer.host, port: peer.port },
+                    infoHash: infoHash.toString('hex'),
+                    hadError
+                },
+                true
+            ));
         });
     });
 }
 
 
+/**
+ * 将 bencode 解码出的字节序列转为文本
+ * 本地 bencode 解码返回 Uint8Array，直接 toString() 会得到逗号分隔的数字串
+ */
+function toText(value: any): string {
+    if (value === undefined || value === null) return '';
+    if (typeof value === 'string') return value;
+    if (ArrayBuffer.isView(value)) {
+        return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('utf8');
+    }
+    return String(value);
+}
+
+/**
+ * 解析 torrent 路径，path 字段通常是字节序列数组
+ */
+function toPath(value: any): string {
+    if (Array.isArray(value)) {
+        return value.map(toText).join('/');
+    }
+    return toText(value);
+}
+
 export function parseMetaData(rawMetadata: Buffer): ParsedMetadata {
-    let metadata = (bencode as any).decode(rawMetadata) as any;
+    const metadata = (bencode as any).decode(rawMetadata) as any;
+    if (!metadata || !metadata.info) {
+        throw new MetadataError('Invalid metadata: missing info dictionary', {
+            operation: 'metadata_parse'
+        });
+    }
+
     // metadata from bittorrent-protocol pkg is slightly different from the original
-    let infoHash = crypto.createHash('sha1').update((bencode as any).encode(metadata["info"])).digest();
+    const infoHash = crypto.createHash('sha1').update((bencode as any).encode(metadata["info"])).digest();
     let torrentType = "single";
     let filePaths: string[] = [];
     let size = 0;
-    if (Object.prototype.toString.call(metadata.info.files) === "[object Array]") {
+    const info = metadata.info;
+
+    if (Array.isArray(info.files)) {
         torrentType = "multiple";
-        let arr: string[] = [];
-        for (let item of metadata.info.files) {
-            try {
-                if (item['path']) {
-                    let str = item['path'].toString();
-                    if (str !== '') {
-                        arr.push(str);
-                    }
+        const arr: string[] = [];
+        for (const item of info.files) {
+            if (!item) continue;
+            if (item['path']) {
+                const str = toPath(item['path']);
+                if (str !== '') {
+                    arr.push(str);
                 }
-                if (item['length']) {
-                    size += item['length'];
-                }
-            } catch (e) {
+            }
+            if (typeof item['length'] === 'number') {
+                size += item['length'];
             }
         }
         filePaths = arr;
     }
-    else if (metadata.info.files) {
-        if (metadata.info.files['path']) {
-            filePaths = [metadata.info.files['path'].toString()];
+    else if (info.files) {
+        if (info.files['path']) {
+            filePaths = [toPath(info.files['path'])];
         }
     }
-    else if (!metadata.info.files && metadata.info["length"]) {
-        size = metadata.info.length;
-        filePaths.push(metadata.info.name.toString());
+    else if (!info.files && info["length"]) {
+        size = info.length;
+        filePaths.push(toText(info.name));
     }
 
     return {
         infoHash,
-        name: metadata.info.name.toString(),
+        name: toText(info.name),
         size,
         torrentType: torrentType as 'single' | 'multiple',
         filePaths,
-        info: metadata.info,
+        info,
         rawMetadata
     };
 }

@@ -86,14 +86,15 @@ export class RetryManager extends EventEmitter {
     }
     
     while (attempt < maxAttempts) {
+      let timeoutHandle: NodeJS.Timeout | undefined;
       try {
         this.stats.totalAttempts++;
         
         const result = await Promise.race([
           operation(),
-          new Promise<never>((_, reject) => 
-            setTimeout(() => reject(new TimeoutError('Operation timeout')), this.config.requestTimeout)
-          )
+          new Promise<never>((_, reject) => {
+            timeoutHandle = setTimeout(() => reject(new TimeoutError('Operation timeout')), this.config.requestTimeout);
+          })
         ]);
         
         this.stats.successfulAttempts++;
@@ -126,6 +127,11 @@ export class RetryManager extends EventEmitter {
         
         // 等待延迟时间
         await new Promise(resolve => setTimeout(resolve, delay));
+      } finally {
+        // 操作完成后清除超时定时器，避免每次调用残留一个定时器
+        if (timeoutHandle) {
+          clearTimeout(timeoutHandle);
+        }
       }
     }
     

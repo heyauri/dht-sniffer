@@ -3,7 +3,6 @@ import { ErrorHandlerImpl } from '../errors/error-handler';
 import { CacheError } from '../types/error';
 import { CacheConfig, CacheStats } from '../types/cache';
 import { BaseManager, BaseManagerConfig, ManagerStats } from './base-manager';
-import { CacheAccessHelper, CacheAccessHelperFactory, CacheAccessConfig } from './common/cache-access-helper';
 
 /**
  * 扩展的内存使用情况接口，包含缓存内存信息
@@ -32,17 +31,20 @@ export class CacheManager extends BaseManager {
   private counter: CacheStats;
   protected config: CacheManagerExtendedConfig;
   private compressedCache: Map<string, Buffer>;
-  
-  // 缓存访问助手
-  private fetchedTupleHelper: CacheAccessHelper;
-  private fetchedInfoHashHelper: CacheAccessHelper;
-  
+
+  // 以下状态在清理/统计逻辑中使用，必须显式初始化
+  private cacheAccessHistory: Map<string, { lastAccess: number }> = new Map();
+  private circuitBreakerState: Map<string, any> = new Map();
+  private retryAttempts: Map<string, number> = new Map();
+
   constructor(config: CacheManagerExtendedConfig, errorHandler?: ErrorHandlerImpl) {
     super(config, errorHandler);
     
-    // 设置缓存特定默认配置
+    // 设置缓存特定默认配置（保留 BaseManager 合并进来的通用配置）
     this.config = {
-      enableDynamicSizing: true,
+      ...this.config,
+      // 命中率统计并未在读取路径上完整维护，开启动态调整会周期性重建缓存
+      enableDynamicSizing: false,
       enablePreheating: false,
       minCacheSize: 100,
       maxCacheSize: 100000,
@@ -80,37 +82,16 @@ export class CacheManager extends BaseManager {
     });
     
     this.usefulPeers = new LRUCache<string, { peer: any; infoHash?: Buffer }>({ 
-      max: this.config.usefulPeersSize 
+      max: this.config.usefulPeersSize,
+      // 长期未再出现的 peer 会过期，避免 importUsefulPeers 反复导入失效节点
+      ttl: 24 * 60 * 60 * 1000,
+      updateAgeOnGet: true
     });
     
     this.metadataFetchingCache = new LRUCache({ 
       max: this.config.metadataFetchingCacheSize, 
       ttl: 20 * 1000 
     });
-    
-    // 初始化缓存访问助手
-    const cacheAccessConfig: CacheAccessConfig = {
-      cacheName: 'default',
-      enableCompression: this.config.enableCompression,
-      compressionThreshold: this.config.compressionThreshold,
-      maxRetryAttempts: this.config.maxRetryAttempts,
-      circuitBreakerThreshold: this.config.circuitBreakerThreshold,
-    };
-    
-    // 创建缓存访问助手
-    const fetchedTupleConfig: CacheAccessConfig = {
-      ...cacheAccessConfig,
-      cacheName: 'fetchedTuple'
-    };
-    this.fetchedTupleHelper = CacheAccessHelperFactory.getHelper(this.errorHandler, fetchedTupleConfig);
-    
-    const fetchedInfoHashConfig: CacheAccessConfig = {
-      ...cacheAccessConfig,
-      cacheName: 'fetchedInfoHash'
-    };
-    this.fetchedInfoHashHelper = CacheAccessHelperFactory.getHelper(this.errorHandler, fetchedInfoHashConfig);
-    
-
     
     this.counter = {
       fetchedTupleHit: 0,
@@ -137,28 +118,10 @@ export class CacheManager extends BaseManager {
   }
   
   /**
-   * 从fetchedTuple缓存获取值（带访问记录）
-   * @param key 缓存键
-   * @returns 缓存值或undefined
-   */
-  async getFetchedTupleValue(key: string): Promise<number | undefined> {
-    return this.fetchedTupleHelper.getWithRetry(this.fetchedTuple, key);
-  }
-  
-  /**
    * 获取fetchedInfoHash缓存
    */
   getFetchedInfoHash(): LRUCache<string, number> {
     return this.fetchedInfoHash;
-  }
-  
-  /**
-   * 从fetchedInfoHash缓存获取值（带访问记录）
-   * @param key 缓存键
-   * @returns 缓存值或undefined
-   */
-  async getFetchedInfoHashValue(key: string): Promise<number | undefined> {
-    return this.fetchedInfoHashHelper.getWithRetry(this.fetchedInfoHash, key);
   }
   
   /**
@@ -202,11 +165,34 @@ export class CacheManager extends BaseManager {
   incrementFetchedInfoHashHit(): void {
     this.counter.fetchedInfoHashHit++;
   }
-  
+
+  /**
+   * 记录fetchedTuple未命中
+   */
+  incrementFetchedTupleMiss(): void {
+    this.counter.fetchedTupleMiss++;
+  }
+
+  /**
+   * 记录fetchedInfoHash未命中
+   */
+  incrementFetchedInfoHashMiss(): void {
+    this.counter.fetchedInfoHashMiss++;
+  }
+
   /**
    * 获取缓存统计信息
    */
   getCacheStats(): CacheStats {
+    const hits = this.counter.fetchedTupleHit + this.counter.fetchedInfoHashHit;
+    const misses = this.counter.fetchedTupleMiss + this.counter.fetchedInfoHashMiss;
+    const totalRequests = hits + misses;
+    const hitRate = totalRequests > 0 ? hits / totalRequests : 0;
+
+    // 保证外部读取到的命中率始终基于最新计数
+    this.counter.totalRequests = totalRequests;
+    this.counter.hitRate = hitRate;
+
     return {
       ...this.counter,
       fetchedTupleSize: this.fetchedTuple.size,
@@ -232,17 +218,17 @@ export class CacheManager extends BaseManager {
     uptime: number;
   } {
     const now = Date.now();
-    const uptime = now - (this.counter.lastCleanupTime - (this.config.cleanupInterval || 0));
+    const uptime = now - this.startTime;
     
     return {
       ...this.getStats(),
       cacheSizes: {
-        fetchedTuple: this.fetchedTuple.max,
-        fetchedInfoHash: this.fetchedInfoHash.max,
-        findNodeCache: this.findNodeCache.max,
-        latestCalledPeers: this.latestCalledPeers.max,
-        usefulPeers: this.usefulPeers.max,
-        metadataFetchingCache: this.metadataFetchingCache.max
+        fetchedTuple: this.fetchedTuple.size,
+        fetchedInfoHash: this.fetchedInfoHash.size,
+        findNodeCache: this.findNodeCache.size,
+        latestCalledPeers: this.latestCalledPeers.size,
+        usefulPeers: this.usefulPeers.size,
+        metadataFetchingCache: this.metadataFetchingCache.size
       },
       accessHistorySize: this.cacheAccessHistory.size,
       uptime
@@ -278,6 +264,13 @@ export class CacheManager extends BaseManager {
       if (this.config.enableCompression && this.shouldCompress(peer)) {
         const compressed = this.compressData(peer);
         this.compressedCache.set(peerKey, compressed);
+
+        // compressedCache 是普通 Map，需要与 usefulPeers 的容量保持同步
+        while (this.compressedCache.size > this.config.usefulPeersSize) {
+          const oldestKey = this.compressedCache.keys().next().value;
+          if (oldestKey === undefined) break;
+          this.compressedCache.delete(oldestKey);
+        }
       }
       
       this.usefulPeers.set(peerKey, { peer, infoHash });
@@ -285,21 +278,6 @@ export class CacheManager extends BaseManager {
     } catch (error) {
       this.handleError('addPeerToCache', error, { peerKey });
     }
-  }
-  
-  /**
-   * 获取所有peers
-   */
-  getAllPeers(): any[] {
-    const peers: any[] = [];
-    for (const [_key, value] of this.usefulPeers) {
-      // 返回包含完整信息的peer对象
-      peers.push({
-        ...value.peer,
-        infoHash: value.infoHash
-      });
-    }
-    return peers;
   }
   
   /**
@@ -403,8 +381,7 @@ export class CacheManager extends BaseManager {
     if (this.fetchedTuple.max > minSize) {
       const newMax = Math.max(this.fetchedTuple.max * 0.8, minSize);
       const entries = Array.from(this.fetchedTuple.entries());
-      // 只保留最新的条目（LRU策略）
-      const entriesToKeep = entries.slice(-Math.floor(newMax));
+      const entriesToKeep = entries.slice(0, Math.floor(newMax));
       this.fetchedTuple = new LRUCache({ 
         max: newMax, 
         ttl: 3 * 60 * 60 * 1000 
@@ -420,8 +397,7 @@ export class CacheManager extends BaseManager {
     if (this.fetchedInfoHash.max > minSize) {
       const newMax = Math.max(this.fetchedInfoHash.max * 0.8, minSize);
       const entries = Array.from(this.fetchedInfoHash.entries());
-      // 只保留最新的条目（LRU策略）
-      const entriesToKeep = entries.slice(-Math.floor(newMax));
+      const entriesToKeep = entries.slice(0, Math.floor(newMax));
       this.fetchedInfoHash = new LRUCache({ 
         max: newMax, 
         ttl: 72 * 60 * 60 * 1000 
@@ -499,9 +475,6 @@ export class CacheManager extends BaseManager {
   }
   
 
-  
-
-  
   /**
    * 获取管理器名称
    */
@@ -554,6 +527,7 @@ export class CacheManager extends BaseManager {
    * 验证配置
    */
   public validateConfig(config: CacheManagerExtendedConfig): void {
+    super.validateConfig(config);
     const cacheConfig = config as CacheManagerExtendedConfig;
     
     if (cacheConfig.fetchedTupleSize !== undefined && (typeof cacheConfig.fetchedTupleSize !== 'number' || cacheConfig.fetchedTupleSize <= 0)) {
@@ -722,19 +696,14 @@ export class CacheManager extends BaseManager {
       
       // 使用通用内存清理功能
       this.performMemoryCleanup();
-      
+
+      this.counter.lastCleanupTime = Date.now();
       this.emit('memoryCleaned');
     } catch (error) {
       this.handleCacheError('cleanupMemory', error);
     }
   }
 
-
-
-
-  
-  
-  
   /**
    * 获取压缩缓存统计
    */

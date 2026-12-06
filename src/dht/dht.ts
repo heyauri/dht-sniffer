@@ -169,13 +169,8 @@ class DHT extends EventEmitter {
         this._checkNodes(nodes, true, (_, node) => {
             if (node) {
                 // 确保 node.id 是 Buffer 或 string 类型
-                if (node.id) {
-                    if (Buffer.isBuffer(node.id) || typeof node.id === 'string') {
-                        self.removeNode(node.id)
-                    } else {
-                        // 调试信息：打印 node.id 的类型和值
-                        console.log('Invalid node.id type:', typeof node.id, 'value:', node.id)
-                    }
+                if (node.id && (Buffer.isBuffer(node.id) || typeof node.id === 'string')) {
+                    self.removeNode(node.id)
                 }
             }
             cb(null, node)
@@ -556,8 +551,6 @@ class DHT extends EventEmitter {
         const infoHash = query.a.info_hash
         if (!infoHash) return this._rpc.error(peer, query, [203, '`get_peers` missing required `a.info_hash` field'])
 
-        console.log("get_peers", infoHash, peer)
-        // avoid memory leaks
         this.emit('get_peers', { infoHash: Buffer.from(infoHash), peer: { host, port: peer.port } });
 
         const r = { id: this._rpc.id, token: this._generateToken(host) }
@@ -726,9 +719,12 @@ class DHT extends EventEmitter {
     }
 
     _validateToken(host, token) {
+        // token 来自网络，可能不是 Buffer，直接调用 equals 会抛异常
+        if (!token || typeof token.length !== 'number') return false
+        const tokenBuffer = Buffer.isBuffer(token) ? token : Buffer.from(token)
         const tokenA = this._generateToken(host, this._secrets[0])
         const tokenB = this._generateToken(host, this._secrets[1])
-        return token.equals(tokenA) || token.equals(tokenB)
+        return tokenBuffer.equals(tokenA) || tokenBuffer.equals(tokenB)
     }
 
     _generateToken(host, secret) {
@@ -772,6 +768,8 @@ function encodePeer(host, port) {
 
 function decodePeers(buf) {
     const peers = []
+    // values 应为 6 字节 peer 列表；兼容非标准实现返回单个 Buffer 的情况
+    if (!Array.isArray(buf)) return peers
 
     try {
         for (let i = 0; i < buf.length; i++) {

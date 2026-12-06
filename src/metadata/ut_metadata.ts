@@ -175,6 +175,9 @@ export default class utMetadata extends EventEmitter {
         this._reject(piece)
         return
       }
+      if (!Number.isInteger(piece) || piece < 0 || piece * PIECE_LENGTH >= this._metadataSize) {
+        return
+      }
       const start = piece * PIECE_LENGTH
       let end = start + PIECE_LENGTH
       if (end > this._metadataSize) {
@@ -188,12 +191,21 @@ export default class utMetadata extends EventEmitter {
       if (buf.length > PIECE_LENGTH || !this._fetching) {
         return
       }
-      this.metadata.set(buf, piece * PIECE_LENGTH)
+      // 防止恶意或错误的分片索引造成越界写入并抛异常
+      if (!this.metadata || !Number.isInteger(piece) || piece < 0 || piece >= this._numPieces) {
+        return
+      }
+      const start = piece * PIECE_LENGTH
+      if (start + buf.length > this.metadata.length) {
+        return
+      }
+      this.metadata.set(buf, start)
       this._bitfield.set(piece)
       this._checkDone()
     }
 
     _onReject (piece) {
+      if (!Number.isInteger(piece)) return
       if (this._remainingRejects > 0 && this._fetching) {
         // If we haven't been rejected too much,
         // then try to request the piece again
@@ -205,7 +217,7 @@ export default class utMetadata extends EventEmitter {
     }
 
     _requestPieces () {
-      if (!this._fetching) return
+      if (!this._fetching || !this._metadataSize) return
       this.metadata = new Uint8Array(this._metadataSize)
       for (let piece = 0; piece < this._numPieces; piece++) {
         this._request(piece)

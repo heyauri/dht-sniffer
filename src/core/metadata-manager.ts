@@ -30,8 +30,8 @@ export class MetadataManager extends BaseManager {
   constructor(config: MetadataManagerExtendedConfig, errorHandler: ErrorHandlerImpl, cacheManager: any) {
     super(config, errorHandler);
     
-    // 设置默认配置
-    this.config = Object.assign({
+    // 设置默认配置（保留 BaseManager 合并进来的通用配置）
+    this.config = Object.assign(this.config, {
       enableRetry: true,
       maxRetries: 3,
       retryDelay: 1000,
@@ -70,9 +70,11 @@ export class MetadataManager extends BaseManager {
    * 添加元数据到等待队列
    */
   addQueuingMetadata(infoHash: Buffer, peer: any, reverse = false): void {
+    if (this.isDestroyed) return;
+
     const arr = this.metadataWaitingQueues;
     const infoHashStr = infoHash.toString('hex');
-    const obj: MetadataWaitingItem = { infoHash, peer, infoHashStr };
+    const obj: MetadataWaitingItem = { infoHash, peer, infoHashStr, enqueuedAt: Date.now() };
     
     reverse ? arr.unshift(obj) : arr.push(obj);
     
@@ -88,62 +90,69 @@ export class MetadataManager extends BaseManager {
    * 分发元数据获取任务
    */
   private dispatchMetadata(): void {
-    const fetchings = Object.keys(this.metadataFetchingDict);
-    
-    if (fetchings.length >= this.config.maximumParallelFetchingTorrent) {
-      return;
-    }
-    
-    const nextFetching = this.metadataWaitingQueues.pop();
-    if (!nextFetching) return;
-    
-    const { infoHash, infoHashStr, peer } = nextFetching;
-    const nextFetchingKey = this.getNextFetchingKey(nextFetching);
-    
-    // 检查是否正在获取相同的infohash
-    if (Reflect.has(this.metadataFetchingDict, infoHashStr)) {
-      if (this.aggressiveLimit > 0 && this.aggressiveLimit > fetchings.length) {
-        // AGGRESSIVE CHOICE: 继续获取这个元数据
-      } else {
-        this.metadataWaitingQueues.unshift(nextFetching);
-        
-        // 防止重复infohash的无限分发
-        const metadataFetchingCache = this.cacheManager.getMetadataFetchingCache();
-        if (!metadataFetchingCache.get(infoHashStr)) {
-          metadataFetchingCache.set(infoHashStr, 1);
-          this.dispatchMetadata();
-        }
+    // 使用循环跳过重复/已获取的队列项，避免大队列导致递归过深
+    while (true) {
+      const fetchings = Object.keys(this.metadataFetchingDict);
+
+      if (fetchings.length >= this.config.maximumParallelFetchingTorrent) {
         return;
       }
-    }
-    
-    // 检查是否已经获取过
-    const fetchedTuple = this.cacheManager.getFetchedTuple();
-    const fetchedInfohash = this.cacheManager.getFetchedInfoHash();
-    
-    if (this.config.ignoreFetched && fetchedTuple.get(nextFetchingKey)) {
-      this.cacheManager.incrementFetchedTupleHit();
-      this.dispatchMetadata();
+
+      const nextFetching = this.metadataWaitingQueues.pop();
+      if (!nextFetching) return;
+
+      const { infoHash, infoHashStr, peer } = nextFetching;
+      const nextFetchingKey = this.getNextFetchingKey(nextFetching);
+
+      // 检查是否正在获取相同的infohash
+      if (Reflect.has(this.metadataFetchingDict, infoHashStr)) {
+        if (this.aggressiveLimit > 0 && this.aggressiveLimit > fetchings.length) {
+          // AGGRESSIVE CHOICE: 继续获取这个元数据
+        } else {
+          // 追加回队列尾部（O(1)），避免大队列下 unshift 的 O(n) 搬移
+          this.metadataWaitingQueues.push(nextFetching);
+
+          // 防止重复infohash的无限分发
+          const metadataFetchingCache = this.cacheManager.getMetadataFetchingCache();
+          if (!metadataFetchingCache.get(infoHashStr)) {
+            metadataFetchingCache.set(infoHashStr, 1);
+            continue;
+          }
+          return;
+        }
+      }
+
+      // 检查是否已经获取过
+      const fetchedTuple = this.cacheManager.getFetchedTuple();
+      const fetchedInfohash = this.cacheManager.getFetchedInfoHash();
+
+      if (this.config.ignoreFetched) {
+        if (fetchedTuple.get(nextFetchingKey)) {
+          this.cacheManager.incrementFetchedTupleHit();
+          continue;
+        }
+        this.cacheManager.incrementFetchedTupleMiss();
+
+        if (fetchedInfohash.get(infoHashStr)) {
+          this.cacheManager.incrementFetchedInfoHashHit();
+          continue;
+        }
+        this.cacheManager.incrementFetchedInfoHashMiss();
+      }
+
+      // 记录获取状态
+      if (!this.metadataFetchingDict[infoHashStr]) {
+        this.metadataFetchingDict[infoHashStr] = 1;
+      } else if (this.aggressiveLimit > 0) {
+        this.metadataFetchingDict[infoHashStr] += 1;
+      }
+
+      fetchedTuple.set(nextFetchingKey, 1);
+
+      // 执行获取
+      this.fetchMetadata(infoHash, peer, infoHashStr);
       return;
     }
-    
-    if (this.config.ignoreFetched && fetchedInfohash.get(infoHashStr)) {
-      this.cacheManager.incrementFetchedInfoHashHit();
-      this.dispatchMetadata();
-      return;
-    }
-    
-    // 记录获取状态
-    if (!this.metadataFetchingDict[infoHashStr]) {
-      this.metadataFetchingDict[infoHashStr] = 1;
-    } else if (this.aggressiveLimit > 0) {
-      this.metadataFetchingDict[infoHashStr] += 1;
-    }
-    
-    fetchedTuple.set(nextFetchingKey, 1);
-    
-    // 执行获取
-    this.fetchMetadata(infoHash, peer, infoHashStr);
   }
   
   /**
@@ -169,10 +178,10 @@ export class MetadataManager extends BaseManager {
       this.emit('metadata', { infoHash, metadata });
       
       const fetchedInfohash = this.cacheManager.getFetchedInfoHash();
-      const usefulPeers = this.cacheManager.getUsefulPeers();
       
       fetchedInfohash.set(infoHashStr, 1);
-      usefulPeers.set(`${peer.host}:${peer.port}`, peer);
+      // 统一通过 addPeerToCache 写入，保证缓存值为 {peer, infoHash} 结构
+      this.cacheManager.addPeerToCache(`${peer.host}:${peer.port}`, { peer, infoHash });
       
       if (this.config.ignoreFetched) {
         this.removeDuplicatedWaitingObjects(infoHashStr);
@@ -219,8 +228,6 @@ export class MetadataManager extends BaseManager {
         retryCount: this.retryCount[infoHashStr] || 0
       });
     } finally {
-      this.dispatchMetadata();
-      
       if (this.metadataFetchingDict[infoHashStr] && this.metadataFetchingDict[infoHashStr] > 1) {
         this.metadataFetchingDict[infoHashStr] -= 1;
       } else {
@@ -236,7 +243,7 @@ export class MetadataManager extends BaseManager {
       }
     }
     
-    // 提高效率
+    // 槽位释放后再分发下一个任务
     this.dispatchMetadata();
   }
   
@@ -244,23 +251,14 @@ export class MetadataManager extends BaseManager {
    * 提升元数据获取效率
    */
   private boostMetadataFetching(): void {
-    let counter;
-    
-    while (true) {
-      if (this.metadataWaitingQueues.length === 0) break;
-      
-      const fetchingLength = Object.keys(this.metadataFetchingDict).length;
-      if (fetchingLength >= this.config.maximumParallelFetchingTorrent) break;
-      
-      const waitingKeysNumber = this.getUniqueWaitingKeys().length;
-      if (waitingKeysNumber > fetchingLength) {
-        if (counter === undefined) counter = this.metadataWaitingQueues.length;
-        this.dispatchMetadata();
-        counter--;
-        if (counter <= 0) break;
-      } else {
+    // 只按空闲槽位填充，避免每轮全量扫描队列（原实现为 O(n²)）
+    let guard = this.metadataWaitingQueues.length;
+
+    while (guard-- > 0 && this.metadataWaitingQueues.length > 0) {
+      if (Object.keys(this.metadataFetchingDict).length >= this.config.maximumParallelFetchingTorrent) {
         break;
       }
+      this.dispatchMetadata();
     }
   }
   
@@ -318,6 +316,7 @@ export class MetadataManager extends BaseManager {
       }
       
       tuple.infoHash = Buffer.from(tuple.infoHashStr, 'hex');
+      tuple.enqueuedAt = tuple.enqueuedAt || Date.now();
       this.metadataWaitingQueues.push(tuple);
     }
   }
@@ -327,7 +326,8 @@ export class MetadataManager extends BaseManager {
    */
   getMetadataStats() {
     const fetchings = Object.keys(this.metadataFetchingDict);
-    const cacheStats = this.cacheManager.getStats();
+    // 使用轻量缓存统计，避免重复采集进程内存信息
+    const cacheStats = this.cacheManager.getCacheStats();
     const uptime = Date.now() - this.startTime;
     
     return {
@@ -408,6 +408,7 @@ export class MetadataManager extends BaseManager {
    * 验证配置
    */
   public validateConfig(config: MetadataManagerConfig): void {
+    super.validateConfig(config);
     const metadataConfig = config as MetadataManagerConfig;
     if (metadataConfig.maximumParallelFetchingTorrent < 1) {
       throw new Error('maximumParallelFetchingTorrent must be greater than 0');
@@ -459,10 +460,11 @@ export class MetadataManager extends BaseManager {
     const now = Date.now();
     const maxAge = 3600000; // 1小时
     
-    // 清理等待队列中的过期项
+    // 清理等待队列中的过期项（按各自的入队时间判断）
     const originalLength = this.metadataWaitingQueues.length;
-    this.metadataWaitingQueues = this.metadataWaitingQueues.filter(_item => {
-      return now - this.startTime < maxAge;
+    this.metadataWaitingQueues = this.metadataWaitingQueues.filter(item => {
+      const enqueuedAt = item.enqueuedAt || now;
+      return now - enqueuedAt < maxAge;
     });
     
     const cleanedCount = originalLength - this.metadataWaitingQueues.length;

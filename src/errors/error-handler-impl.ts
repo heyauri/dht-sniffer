@@ -16,6 +16,8 @@ export class ErrorHandlerImpl extends EventEmitter implements ErrorHandler {
   private errorCounts: Map<ErrorType, number> = new Map();
   private lastErrorTime: Map<ErrorType, number> = new Map();
   private handlers: Map<ErrorType, (error: AppError) => void> = new Map();
+  // 低级别错误的日志节流记录
+  private lastLogTime: Map<string, number> = new Map();
   
   constructor() {
     super();
@@ -106,15 +108,9 @@ export class ErrorHandlerImpl extends EventEmitter implements ErrorHandler {
    */
   private normalizeError(error: Error | AppError, context: Partial<ErrorContext>): AppError {
     if (isAppError(error)) {
-      // 如果是AppError，合并上下文
-      return new AppError(
-        error.message,
-        error.type,
-        error.severity,
-        { ...error.context, ...context },
-        error.recoverable,
-        error.recoveryStrategy
-      );
+      // 复用已有 AppError，仅补充上下文；避免每次处理都重新捕获堆栈
+      Object.assign(error.context, context);
+      return error;
     } else {
       // 如果是普通Error，转换为AppError
       return new AppError(
@@ -157,6 +153,22 @@ export class ErrorHandlerImpl extends EventEmitter implements ErrorHandler {
    * 记录错误到控制台
    */
   private logError(error: AppError): void {
+    const isHighSeverity = error.severity === ErrorSeverity.HIGH ||
+      error.severity === ErrorSeverity.ERROR ||
+      error.severity === ErrorSeverity.CRITICAL ||
+      error.severity === ErrorSeverity.FATAL;
+
+    // 低级别错误（如单个 peer 抓取失败）可能高频出现，按类型做 5s 日志节流
+    if (!isHighSeverity) {
+      const throttleKey = `${error.type}:${error.severity}`;
+      const now = Date.now();
+      const lastLog = this.lastLogTime.get(throttleKey) || 0;
+      if (now - lastLog < 5000) {
+        return;
+      }
+      this.lastLogTime.set(throttleKey, now);
+    }
+
     const timestamp = new Date(error.timestamp).toISOString();
     const logMessage = `[${timestamp}] [${error.type}] [${error.severity}] ${error.message} (ID: ${error.errorId})`;
     
@@ -180,7 +192,8 @@ export class ErrorHandlerImpl extends EventEmitter implements ErrorHandler {
         break;
     }
     
-    if (error.stack) {
+    // 只在严重错误时打印堆栈
+    if (error.stack && isHighSeverity) {
       console.error(error.stack);
     }
   }

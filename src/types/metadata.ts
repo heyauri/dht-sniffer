@@ -78,6 +78,7 @@ export interface MetadataWaitingItem {
   infoHash: Buffer;
   peer: Peer;
   infoHashStr: string;
+  enqueuedAt?: number;
 }
 
 /**

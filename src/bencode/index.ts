@@ -9,4 +9,7 @@ import byteLength from './encoding-length'
  * @return {Number} byteCount
  */
 const encodingLength = byteLength
+
+// 同时提供具名导出，避免 `import * as bencode` 编译后拿不到方法
+export { encode, decode, byteLength, encodingLength }
 export default { encode, decode, byteLength, encodingLength }

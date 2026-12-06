@@ -53,6 +53,7 @@ export abstract class BaseManager extends withConfigValidation(
   protected cleanupInterval: NodeJS.Timeout | null;
   protected startTime: number;
   protected cleanupCount: number;
+  protected lastCleanupTime: number;
   protected isDestroyed: boolean;
   // 通用功能模块
   protected retryManager?: RetryManager;
@@ -72,6 +73,7 @@ export abstract class BaseManager extends withConfigValidation(
     
     this.cleanupInterval = null;
     this.startTime = Date.now();
+    this.lastCleanupTime = this.startTime;
     this.cleanupCount = 0;
     this.isDestroyed = false;
     
@@ -191,7 +193,7 @@ export abstract class BaseManager extends withConfigValidation(
     return {
       uptime: Date.now() - this.startTime,
       memoryUsage: this.getMemoryUsage(),
-      lastCleanupTime: this.startTime + (this.cleanupCount * (this.config.cleanupInterval || 0)),
+      lastCleanupTime: this.lastCleanupTime,
       cleanupCount: this.cleanupCount
     };
   }
@@ -262,6 +264,7 @@ export abstract class BaseManager extends withConfigValidation(
     try {
       this.performCleanup();
       this.cleanupCount++;
+      this.lastCleanupTime = Date.now();
       
       // 检查内存使用情况
       if (this.config.enableMemoryMonitoring) {

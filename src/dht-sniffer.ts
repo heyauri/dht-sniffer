@@ -16,6 +16,7 @@ export interface DHTSnifferConfig {
   address?: string;
   port?: number;
   bootstrap?: string[];
+  bootstrapNodes?: Array<{ host: string; port: number; id?: Buffer }>;
   nodesMaxSize?: number;
   refreshPeriod?: number;
   announcePeriod?: number;
@@ -114,8 +115,9 @@ export class DHTSniffer extends EventEmitter {
     // 将扁平配置转换为分组配置结构进行验证
     const groupedConfig = this.transformConfigForValidation(this.config);
 
-    // 验证配置
-    const validationResult = this.configValidator.validateAll(groupedConfig);
+    // 验证配置（errorMonitorConfig 没有对应的验证器，不参与分组校验）
+    const { errorMonitorConfig: _errorMonitorConfig, ...validatableConfig } = groupedConfig;
+    const validationResult = this.configValidator.validateAll(validatableConfig);
     const hasErrors = Object.values(validationResult).some(result => !result.isValid);
     if (hasErrors) {
       const errorMessages = Object.entries(validationResult)
@@ -125,11 +127,8 @@ export class DHTSniffer extends EventEmitter {
       throw new Error(`Configuration validation failed: ${errorMessages}`);
     }
 
-    // 初始化事件总线
+    // 初始化事件总线（容器在业务组件初始化时统一创建）
     this.eventBus = createDefaultEventBus();
-
-    // 初始化依赖注入容器
-    this.container = createDefaultContainer(this.config);
   }
 
   /**
@@ -168,8 +167,8 @@ export class DHTSniffer extends EventEmitter {
     // 监听DHT管理器事件
     this.eventBus.subscribe(EventTypes.DHT.peerFound, (peerInfo: { peer: any; infoHash: Buffer }) => {
       const { peer, infoHash } = peerInfo;
-      // 通过事件总线通知元数据管理器
-      this.eventBus.publish(EventTypes.METADATA.queueRequest, { infoHash, peer });
+      // 通过事件总线通知元数据管理器（高频事件不记录历史）
+      this.eventBus.publish(EventTypes.METADATA.queueRequest, { infoHash, peer }, { recordHistory: false });
       // 转发到外部事件
       this.emit('peer', peerInfo);
     });
@@ -217,13 +216,13 @@ export class DHTSniffer extends EventEmitter {
    * 设置管理器事件转发
    */
   private setupManagerEventForwarding(): void {
-    // DHT管理器事件转发到事件总线
+    // DHT管理器事件转发到事件总线（peer/node 为高频事件，不写入事件历史）
     this.dhtManager.on('peer', (peerInfo: { peer: any; infoHash: Buffer }) => {
-      this.eventBus.publish(EventTypes.DHT.peerFound, peerInfo);
+      this.eventBus.publish(EventTypes.DHT.peerFound, peerInfo, { recordHistory: false });
     });
 
     this.dhtManager.on('node', (node: any) => {
-      this.eventBus.publish(EventTypes.DHT.nodeFound, node);
+      this.eventBus.publish(EventTypes.DHT.nodeFound, node, { recordHistory: false });
     });
 
     this.dhtManager.on('error', (error: Error) => {
@@ -235,7 +234,7 @@ export class DHTSniffer extends EventEmitter {
     });
 
     this.dhtManager.on('infoHash', (peerInfo: { infoHash: Buffer; peer: any }) => {
-      this.eventBus.publish(EventTypes.DHT.infoHashFound, peerInfo);
+      this.eventBus.publish(EventTypes.DHT.infoHashFound, peerInfo, { recordHistory: false });
     });
 
     // 元数据管理器事件转发到事件总线
@@ -263,9 +262,6 @@ export class DHTSniffer extends EventEmitter {
       // 在DHT管理器启动后，设置PeerManager的DHT实例
       const dhtInstance = this.dhtManager.getDHT();
       this.peerManager.setDHT(dhtInstance);
-
-      // 更新容器中的DHT实例引用
-      this.container.register('dhtInstance', dhtInstance);
 
       this.isRunning = true;
       this.startTime = Date.now();
@@ -312,17 +308,10 @@ export class DHTSniffer extends EventEmitter {
       // 停止DHT管理器
       await this.dhtManager.stop();
 
-      // 清理元数据管理器
+      // 清理运行期数据，但保留管理器实例，保证 stop() 之后仍可重新 start()
       this.metadataManager.clear();
-
-      // 清理缓存管理器
-      await this.cacheManager.destroy();
-
-      // 清理节点管理器
+      this.cacheManager.clearAllCaches();
       this.peerManager.clear();
-
-      // 清理架构组件
-      await this.cleanupArchitectureComponents();
 
       this.isRunning = false;
       this.isShuttingDown = false;
@@ -353,10 +342,10 @@ export class DHTSniffer extends EventEmitter {
   }
 
   /**
-   * 查找节点
+   * 查找距离 target 最近的节点
    */
   findNode(target: Buffer): void {
-    this.dhtManager.findNode(target);
+    this.dhtManager.findNodesByTarget(target);
   }
 
   /**
@@ -432,21 +421,20 @@ export class DHTSniffer extends EventEmitter {
   /**
    * 获取统计信息
    */
-  getStats() {
+  getFullStats() {
     const dhtStats = this.dhtManager.getStats();
     const metadataStats = this.metadataManager.getStats();
     const errorStats = this.errorMonitor.getStats();
-    const cacheStats = this.cacheManager.getStats();
-    const peerStats = this.peerManager.getStats();
+    const cacheStats = this.cacheManager.getCacheStats();
 
     const memoryUsage = process.memoryUsage();
     const uptime = Date.now() - this.startTime;
 
+    // dhtStats 中已包含 peerManager 的 nodeCount/peerCount，无需重复采集
     return {
       ...dhtStats,
       ...metadataStats,
       ...cacheStats,
-      ...peerStats,
       errors: errorStats,
       system: {
         uptime,
@@ -461,6 +449,20 @@ export class DHTSniffer extends EventEmitter {
         },
         cpu: process.cpuUsage()
       }
+    };
+  }
+  /**
+   * 获取统计信息
+   */
+  getStats() {
+    const stats = this.getFullStats();
+
+    return {
+      nodeCount: stats.nodeCount,
+      peerCount: stats.peerCount,
+      successFetchCount: stats.successFetchCount,
+      totalFetchCount: stats.totalFetchCount,
+      system: stats.system
     };
   }
 
@@ -543,10 +545,12 @@ export class DHTSniffer extends EventEmitter {
 
     // DHT相关配置
     if (config.port !== undefined) groupedConfig.dht.port = config.port;
+    if (config.address !== undefined) groupedConfig.dht.address = config.address;
     if (config.nodesMaxSize !== undefined) groupedConfig.dht.nodesMaxSize = config.nodesMaxSize;
     if (config.refreshPeriod !== undefined) groupedConfig.dht.refreshPeriod = config.refreshPeriod;
     if (config.announcePeriod !== undefined) groupedConfig.dht.announcePeriod = config.announcePeriod;
-    if (config.bootstrapNodes !== undefined) groupedConfig.dht.bootstrap = config.bootstrapNodes;
+    if (config.bootstrap !== undefined) groupedConfig.dht.bootstrap = config.bootstrap;
+    if (config.bootstrapNodes !== undefined) groupedConfig.dht.bootstrapNodes = config.bootstrapNodes;
 
     // 元数据相关配置
     if (config.maximumParallelFetchingTorrent !== undefined) groupedConfig.metadata.maximumParallelFetchingTorrent = config.maximumParallelFetchingTorrent;
@@ -555,17 +559,17 @@ export class DHTSniffer extends EventEmitter {
     if (config.ignoreFetched !== undefined) groupedConfig.metadata.ignoreFetched = config.ignoreFetched;
     if (config.aggressiveLevel !== undefined) groupedConfig.metadata.aggressiveLevel = config.aggressiveLevel;
 
-    // 缓存相关配置
-    if (config.maxSize !== undefined) groupedConfig.cache.maxSize = config.maxSize;
-    if (config.ttl !== undefined) groupedConfig.cache.ttl = config.ttl;
+    // 缓存相关配置：支持通过 cacheConfig 自定义
+    const cacheConfig = config.cacheConfig || {};
+    groupedConfig.cache = { ...cacheConfig };
 
     // 确保缓存配置包含必需的参数
-    groupedConfig.cache.fetchedTupleSize = config.fetchedTupleSize || 1000;
-    groupedConfig.cache.fetchedInfoHashSize = config.fetchedInfoHashSize || 5000;
-    groupedConfig.cache.findNodeCacheSize = config.findNodeCacheSize || 2000;
-    groupedConfig.cache.latestCalledPeersSize = config.latestCalledPeersSize || 1000;
-    groupedConfig.cache.usefulPeersSize = config.usefulPeersSize || 5000;
-    groupedConfig.cache.metadataFetchingCacheSize = config.metadataFetchingCacheSize || 1000;
+    groupedConfig.cache.fetchedTupleSize = cacheConfig.fetchedTupleSize || 1000;
+    groupedConfig.cache.fetchedInfoHashSize = cacheConfig.fetchedInfoHashSize || 5000;
+    groupedConfig.cache.findNodeCacheSize = cacheConfig.findNodeCacheSize || 2000;
+    groupedConfig.cache.latestCalledPeersSize = cacheConfig.latestCalledPeersSize || 1000;
+    groupedConfig.cache.usefulPeersSize = cacheConfig.usefulPeersSize || 5000;
+    groupedConfig.cache.metadataFetchingCacheSize = cacheConfig.metadataFetchingCacheSize || 1000;
 
     // 对等节点相关配置
     if (config.maxNodes !== undefined) groupedConfig.peer.maxNodes = config.maxNodes;
@@ -573,6 +577,7 @@ export class DHTSniffer extends EventEmitter {
     // 错误处理相关配置
     if (config.enableErrorHandling !== undefined) groupedConfig.error.enableErrorHandling = config.enableErrorHandling;
     if (config.maxErrorHistory !== undefined) groupedConfig.error.maxErrorHistory = config.maxErrorHistory;
+    if (config.errorMonitorConfig !== undefined) groupedConfig.errorMonitorConfig = config.errorMonitorConfig;
 
     // 系统相关配置
     if (config.enablePerformanceMonitoring !== undefined) {
@@ -629,7 +634,7 @@ export class DHTSniffer extends EventEmitter {
     }
 
     this.performanceMonitoringInterval = setInterval(() => {
-      const stats = this.getStats();
+      const stats = this.getFullStats();
       const memoryUsage = stats.system.memory;
 
       // 检查内存使用
@@ -715,27 +720,39 @@ export class DHTSniffer extends EventEmitter {
     healthy: boolean;
     checks: {
       dhtManager: boolean;
+      network: boolean;
       peerManager: boolean;
       metadataManager: boolean;
-      cacheManager: boolean;
       memory: boolean;
     };
     issues: string[];
   }> {
+    const now = Date.now();
+    const uptime = now - this.startTime;
+    const startupGracePeriod = 5 * 60 * 1000;
+    const isStartingUp = uptime < startupGracePeriod;
+
+    const lastReceive = this.dhtManager.getLastReceiveTime();
+    const metadataStats = this.metadataManager.getStats();
+    const stalledMetadata = metadataStats.metadataWaitingQueueSize > 0
+      && metadataStats.activeFetchingCount === 0;
+
     const checks = {
-      dhtManager: this.dhtManager.getIsRunning(),
-      peerManager: this.peerManager.getStats().nodeCount > 0,
-      metadataManager: this.metadataManager.getStats().activeFetchingCount >= 0,
-      cacheManager: this.cacheManager.getStats().totalSize >= 0,
+      // 启动宽限期内不校验监听/节点数，避免刚启动就被判为异常
+      dhtManager: this.dhtManager.getIsRunning()
+        && (isStartingUp || this.dhtManager.isListening()),
+      network: isStartingUp || (lastReceive > 0 && now - lastReceive < startupGracePeriod),
+      peerManager: isStartingUp || this.peerManager.getNodeCount() > 0,
+      metadataManager: !stalledMetadata,
       memory: process.memoryUsage().heapUsed < this.config.maxMemoryUsage!
     };
 
     const issues: string[] = [];
 
-    if (!checks.dhtManager) issues.push('DHT Manager is not running');
+    if (!checks.dhtManager) issues.push('DHT Manager is not running or not listening');
+    if (!checks.network) issues.push('No DHT message received in the last 5 minutes');
     if (!checks.peerManager) issues.push('Peer Manager has no nodes');
-    if (!checks.metadataManager) issues.push('Metadata Manager has issues');
-    if (!checks.cacheManager) issues.push('Cache Manager has issues');
+    if (!checks.metadataManager) issues.push('Metadata queue is stalled');
     if (!checks.memory) issues.push('Memory usage too high');
 
     return {
@@ -844,16 +861,20 @@ export class DHTSniffer extends EventEmitter {
 
     this.emit('shuttingDown');
 
+    let timeoutHandle: NodeJS.Timeout | undefined;
     try {
       // 设置超时
-      const timeoutPromise = new Promise((_, reject) => {
-        setTimeout(() => reject(new Error('Graceful shutdown timeout')), this.config.gracefulShutdownTimeout);
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => reject(new Error('Graceful shutdown timeout')), this.config.gracefulShutdownTimeout);
       });
 
       await Promise.race([
         this.stop(),
         timeoutPromise
       ]);
+
+      // 关闭完成后释放架构组件
+      await this.cleanupArchitectureComponents();
 
       const completedShutdownInfo = {
         timestamp: Date.now(),
@@ -875,6 +896,11 @@ export class DHTSniffer extends EventEmitter {
 
       this.emit('shutdownFailed', error);
       throw error;
+    } finally {
+      // 清除定时器，避免关闭完成后进程被遗留的定时器拖住
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+      }
     }
   }
 }
