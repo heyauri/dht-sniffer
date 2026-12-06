@@ -81,6 +81,7 @@ export class MemoryManager extends EventEmitter {
     this.cleanupInterval = setInterval(() => {
       this.performMemoryCleanup();
     }, this.config.cleanupInterval);
+    this.cleanupInterval.unref?.();
   }
 
   /**

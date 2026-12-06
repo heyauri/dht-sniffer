@@ -83,6 +83,7 @@ export class PerformanceMonitor extends EventEmitter {
     this.monitoringInterval = setInterval(() => {
       this.performMonitoring();
     }, this.config.monitoringInterval);
+    this.monitoringInterval.unref?.();
   }
 
   /**

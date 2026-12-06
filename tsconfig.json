@@ -4,6 +4,7 @@
         "target": "es2015",
         "allowJs": true,
         "noImplicitAny": false,
+        "declaration": true,
         "removeComments": true,
         "preserveConstEnums": true,
         "sourceMap": false,

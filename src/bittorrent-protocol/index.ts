@@ -1,6 +1,5 @@
 /*! bittorrent-protocol. MIT License. WebTorrent LLC <https://webtorrent.io/opensource> */
 // "bittorrent-protocol": "^4.1.20"
-//@ts-nocheck
 import bencode from '../bencode'
 import BitField from 'bitfield'
 import * as crypto from 'crypto'
@@ -63,6 +62,11 @@ function setUint32(buffer, at, value) {
 }
 
 class Request {
+  piece: number
+  offset: number
+  length: number
+  callback: (...args: any[]) => void
+
   constructor(piece, offset, length, callback) {
     this.piece = piece
     this.offset = offset
@@ -72,6 +76,8 @@ class Request {
 }
 
 class HaveAllBitField {
+  buffer: any
+
   constructor() {
     this.buffer = new Uint8Array() // dummy
   }
@@ -84,6 +90,9 @@ class HaveAllBitField {
 }
 
 class Wire extends Duplex {
+  // 上游 fork 的大量状态字段在构造函数中动态建立
+  [key: string]: any;
+
   constructor(type = null, retries = 0, peEnabled = false) {
     super()
 
@@ -213,7 +222,7 @@ class Wire extends Duplex {
     return this
   }
 
-  end(data) {
+  end(data?) {
     if (this.destroyed || this.destroying) return
     this._debug('end')
     this._onUninterested()
@@ -299,7 +308,7 @@ class Wire extends Duplex {
     const view = new DataView(vcAndProvideBuffer.buffer)
 
     view.setInt16(12, padCLen) // pad C length
-    padCBuffer.copy(vcAndProvideBuffer, 14)
+    vcAndProvideBuffer.set(padCBuffer, 14)
     view.setInt16(14 + padCLen, 0) // IA length
     vcAndProvideBuffer = this._encryptHandshake(vcAndProvideBuffer)
 
@@ -699,7 +708,7 @@ class Wire extends Duplex {
     this.emit('pe3', sKeyHash)
   }
 
-  _onPe3Encrypted(vcBuffer, peerProvideBuffer) {
+  _onPe3Encrypted(vcBuffer, peerProvideBuffer, _padCBuffer?, _iaBuffer?) {
     if (!equal(vcBuffer, VC)) {
       this._debug('Error: verification constant did not match')
       this.destroy()
@@ -1215,7 +1224,7 @@ class Wire extends Duplex {
   /**
    * Reads the handshake as specified by the bittorrent wire protocol.
    */
-  _parseHandshake() {
+  _parseHandshake(_unused?) {
     this._parse(1, buffer => {
       const pstrlen = buffer[0]
       if (pstrlen !== 19) {

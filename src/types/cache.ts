@@ -14,6 +14,8 @@ export interface CacheConfig {
   latestCalledPeersSize: number;
   usefulPeersSize: number;
   metadataFetchingCacheSize: number;
+  /** usefulPeers 的存活时间，默认 24 小时 */
+  usefulPeersTtl?: number;
   enableDynamicSizing?: boolean;
   enablePreheating?: boolean;
   minCacheSize?: number;

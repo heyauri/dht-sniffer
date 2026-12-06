@@ -211,6 +211,8 @@ export class ErrorMonitor extends EventEmitter {
         this.recoveryStartTime = 0;
       }
     }, this.config.statsIntervalMs);
+    // 统计定时器不应阻止进程退出（库被嵌入时尤为重要）
+    this.statsInterval.unref?.();
   }
 
   /**

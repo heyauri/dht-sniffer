@@ -1,0 +1,50 @@
+import { ErrorHandlerImpl } from '../errors/error-handler';
+import { MetadataWaitingItem, MetadataManagerConfig, MetadataStats } from '../types/metadata';
+import { BaseManager, BaseManagerConfig, ManagerStats } from './base-manager';
+export interface MetadataManagerExtendedConfig extends MetadataManagerConfig, BaseManagerConfig {
+}
+export declare class MetadataManager extends BaseManager {
+    protected config: MetadataManagerExtendedConfig;
+    private cacheManager;
+    private metadataWaitingQueues;
+    private metadataFetchingDict;
+    private aggressiveLimit;
+    private queuedKeys;
+    private waitingInfoHashCounts;
+    private activeFetchCount;
+    protected startTime: number;
+    private totalFetchCount;
+    private successFetchCount;
+    private failedFetchCount;
+    private retryCount;
+    constructor(config: MetadataManagerExtendedConfig, errorHandler: ErrorHandlerImpl, cacheManager: any);
+    addQueuingMetadata(infoHash: Buffer, peer: any, reverse?: boolean): void;
+    private loadFetchedInfoHashStore;
+    private persistFetchedInfoHash;
+    private dispatchMetadata;
+    private fetchMetadata;
+    private boostMetadataFetching;
+    private rebuildQueuedKeys;
+    private trackWaitingItem;
+    private untrackWaitingItem;
+    private getNextFetchingKey;
+    private getUniqueWaitingKeys;
+    exportWaitingQueue(): MetadataWaitingItem[];
+    importWaitingQueue(arr: any[]): void;
+    getMetadataStats(): any;
+    parseMetaData(rawMetadata: Buffer): import("../types/metadata").ParsedMetadata;
+    clearMetadataData(): void;
+    protected getManagerName(): string;
+    protected performCleanup(): void;
+    protected clearData(): void;
+    getStats(): ManagerStats & MetadataStats;
+    protected handleMetadataError(operation: string, error: any, context?: any): void;
+    validateConfig(config: MetadataManagerConfig): void;
+    private startPerformanceMonitoring;
+    private stopPerformanceMonitoring;
+    private cleanupExpiredTasks;
+    protected performMemoryCleanup(): void;
+    protected performDeepCleanup(): void;
+    destroy(): Promise<void>;
+}
+export type { MetadataManagerConfig } from '../types/metadata';

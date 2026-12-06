@@ -27,6 +27,7 @@ export class CacheManager extends BaseManager {
   private latestCalledPeers: LRUCache<string, number>;
   private usefulPeers: LRUCache<string, { peer: any; infoHash?: Buffer }>;
   private metadataFetchingCache: LRUCache<string, number>;
+  private metadataFailureCache: LRUCache<string, number>;
   
   private counter: CacheStats;
   protected config: CacheManagerExtendedConfig;
@@ -84,13 +85,19 @@ export class CacheManager extends BaseManager {
     this.usefulPeers = new LRUCache<string, { peer: any; infoHash?: Buffer }>({ 
       max: this.config.usefulPeersSize,
       // 长期未再出现的 peer 会过期，避免 importUsefulPeers 反复导入失效节点
-      ttl: 24 * 60 * 60 * 1000,
+      ttl: this.config.usefulPeersTtl || 24 * 60 * 60 * 1000,
       updateAgeOnGet: true
     });
     
     this.metadataFetchingCache = new LRUCache({ 
       max: this.config.metadataFetchingCacheSize, 
       ttl: 20 * 1000 
+    });
+
+    // 记录短时间内的抓取失败，避免反复重试同一个失效 peer
+    this.metadataFailureCache = new LRUCache<string, number>({
+      max: this.config.fetchedTupleSize,
+      ttl: 5 * 60 * 1000
     });
     
     this.counter = {
@@ -151,6 +158,13 @@ export class CacheManager extends BaseManager {
   getMetadataFetchingCache(): LRUCache<string, number> {
     return this.metadataFetchingCache;
   }
+
+  /**
+   * 获取元数据抓取失败缓存
+   */
+  getMetadataFailureCache(): LRUCache<string, number> {
+    return this.metadataFailureCache;
+  }
   
   /**
    * 记录fetchedTuple命中
@@ -198,7 +212,9 @@ export class CacheManager extends BaseManager {
       fetchedTupleSize: this.fetchedTuple.size,
       fetchedInfoHashSize: this.fetchedInfoHash.size,
       metadataFetchingCacheSize: this.metadataFetchingCache.size,
-      totalSize: this.fetchedTuple.size + this.fetchedInfoHash.size + this.findNodeCache.size + this.latestCalledPeers.size + this.usefulPeers.size + this.metadataFetchingCache.size
+      totalSize: this.fetchedTuple.size + this.fetchedInfoHash.size + this.findNodeCache.size
+        + this.latestCalledPeers.size + this.usefulPeers.size + this.metadataFetchingCache.size
+        + this.metadataFailureCache.size
     };
   }
   
@@ -246,6 +262,7 @@ export class CacheManager extends BaseManager {
       this.latestCalledPeers.clear();
       this.usefulPeers.clear();
       this.metadataFetchingCache.clear();
+      this.metadataFailureCache.clear();
       this.compressedCache.clear();
       this.emit('cachesCleared');
     } catch (error) {
@@ -498,6 +515,7 @@ export class CacheManager extends BaseManager {
     this.cacheAccessHistory.clear();
     this.circuitBreakerState.clear();
     this.retryAttempts.clear();
+    this.metadataFailureCache.clear();
     this.compressedCache.clear();
   }
 
@@ -506,7 +524,7 @@ export class CacheManager extends BaseManager {
    */
   getStats(): ManagerStats & CacheStats {
     return {
-      ...super.getStats(),
+      ...this.getStatsLite(),
       ...this.getCacheStats()
     };
   }
@@ -687,7 +705,8 @@ export class CacheManager extends BaseManager {
       this.findNodeCache.purgeStale();
       this.latestCalledPeers.purgeStale();
       this.metadataFetchingCache.purgeStale();
-      
+      this.metadataFailureCache.purgeStale();
+
       // 清理压缩缓存
       this.compressedCache.clear();
       

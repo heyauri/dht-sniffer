@@ -98,11 +98,14 @@ Parses the raw metadata to an object with the following properties:
 ### `sniffer.exportUsefulPeers()`
 Exports useful peers that have successfully provided metadata. In real-world practice, some peers will only send useless infoHashes, whose metadata cannot be fetched from the original source. These peers may also be DHT sniffers, so this sniffer marks those peers that sent useful infoHashes as useful peers. Exporting them and reusing them can help speed up the next execution of the sniffer.
 
+### `sniffer.exportUsefulPeers()`
+Alias of `exportPeers()`, kept for backward compatibility.
+
 ### `sniffer.importPeer(peer)`
 Imports a peer. `peer: {host: String, port: Number}`
 
 ### `sniffer.exportPeers()`
-Exports all known peers from the DHT node.
+Exports all peers currently cached by the sniffer (discovered from the DHT network).
 
 ### `sniffer.importPeers(peers)`
 Imports an array of peers. `peers: Array<{host: String, port: Number}>`
@@ -188,7 +191,7 @@ The period for announcing to the DHT network. Default: 5 minutes (i.e., 300000 m
 Since every metadata request lasts for seconds, the service fetches metadata in parallel. This option is used to limit the number of parallel requests. Default: 16.
 
 ### maximumWaitingQueueSize
-When there are more metadata requests than the maximum parallel limit, calls to the `sniffer.fetchMetaData` function will be put into a waiting queue. This option sets the size of the waiting queue. Default: -1 (no limit).
+When there are more metadata requests than the maximum parallel limit, calls to the `sniffer.fetchMetaData` function will be put into a waiting queue. This option sets the size of the waiting queue. Default: 100000. Set to `-1` to disable the limit.
 
 ### downloadMaxTime
 If the pending request exceeds this value, it will time out. Default: 30000 ms.
@@ -198,6 +201,12 @@ Boolean value. If true, the service will ignore fetched requests that are still 
 
 ### aggressiveLevel
 Default: `0`. Generally, the sniffer will only try to fetch one torrent with the same infoHash at a time. This helps improve efficiency by avoiding fetching duplicate torrents. However, if the sniffer only fetches one or two infoHashes, this feature can slow down the process of fetching a single infoHash. This option can be set to a value between `0` and `1` to increase the number of parallel fetches of the same infoHash.
+
+### blockPrivateAddresses
+Default: `false`. When enabled, metadata requests targeting private, loopback, link-local or CGNAT addresses are rejected before connecting. Useful when running against untrusted swarms while local testing is not needed.
+
+### fetchedInfoHashStorePath
+Optional. Path to a newline-delimited file of fetched infoHashes. Existing entries are loaded on startup and successful fetches are appended, so already-fetched torrents are not requested again after a restart.
 
 ### fetchedTupleSize
 The size of the internal LRU cache that stores tuples like `{infoHash, peer}`. When the `ignoreFetched` option is set to `true` and the tuple is still in cache, metadata fetching requests will be ignored. Default: 1000.

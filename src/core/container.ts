@@ -14,6 +14,15 @@ export class DIContainer extends EventEmitter {
   private singletons: Map<string, any> = new Map();
   private instances: Map<string, any> = new Map();
   private initializing: Set<string> = new Set();
+  // 由调用方注入的实例，容器销毁时不负责销毁它们
+  private externalServices: Set<string> = new Set();
+
+  /**
+   * 标记服务为外部注入
+   */
+  markExternal(name: string): void {
+    this.externalServices.add(name);
+  }
 
   /**
    * 注册服务
@@ -105,24 +114,26 @@ export class DIContainer extends EventEmitter {
   }
 
   /**
-   * 清空所有服务
+   * 清空所有服务（异步等待管理器销毁完成）
    */
-  clear(): void {
-    // 销毁所有实例
-    this.instances.forEach((instance, name) => {
-      if (typeof instance.destroy === 'function') {
+  async clear(): Promise<void> {
+    // 销毁所有内部创建的实例
+    for (const [name, instance] of this.instances) {
+      if (this.externalServices.has(name)) continue;
+      if (instance && typeof instance.destroy === 'function') {
         try {
-          instance.destroy();
+          await instance.destroy();
         } catch (error) {
           console.error(`Error destroying service ${name}:`, error);
         }
       }
-    });
+    }
     
     this.services.clear();
     this.singletons.clear();
     this.instances.clear();
     this.initializing.clear();
+    this.externalServices.clear();
     this.emit('containerCleared');
   }
 
@@ -158,32 +169,55 @@ export class DIContainer extends EventEmitter {
  * @param config 应用配置
  * @returns 配置好的容器
  */
-export function createDefaultContainer(config: any): DIContainer {
+export interface ContainerServices {
+  errorHandler?: ErrorHandlerImpl;
+  errorMonitor?: ErrorMonitor;
+  cacheManager?: CacheManager;
+}
+
+export function createDefaultContainer(config: any, services: ContainerServices = {}): DIContainer {
   const container = new DIContainer();
+
+  const registerExternal = (name: string, instance: any) => {
+    container.register(name, () => instance, true);
+    container.markExternal(name);
+  };
   
   // 注册错误处理器（单例）
-  container.register('errorHandler', () => new ErrorHandlerImpl(), true);
+  if (services.errorHandler) {
+    registerExternal('errorHandler', services.errorHandler);
+  } else {
+    container.register('errorHandler', () => new ErrorHandlerImpl(), true);
+  }
   
   // 注册错误监控器（单例）
-  container.register('errorMonitor', () => {
-    const errorHandler = container.get<ErrorHandlerImpl>('errorHandler');
-    const errorMonitorConfig = config.errorMonitorConfig || {};
-    return new ErrorMonitor(errorHandler, errorMonitorConfig);
-  }, true);
+  if (services.errorMonitor) {
+    registerExternal('errorMonitor', services.errorMonitor);
+  } else {
+    container.register('errorMonitor', () => {
+      const errorHandler = container.get<ErrorHandlerImpl>('errorHandler');
+      const errorMonitorConfig = config.errorMonitorConfig || {};
+      return new ErrorMonitor(errorHandler, errorMonitorConfig);
+    }, true);
+  }
   
   // 注册缓存管理器（单例）
-  container.register('cacheManager', () => {
-    const errorHandler = container.get<ErrorHandlerImpl>('errorHandler');
-    const cacheConfig = config.cache || {
-      fetchedTupleSize: 1000,
-      fetchedInfoHashSize: 5000,
-      findNodeCacheSize: 2000,
-      latestCalledPeersSize: 1000,
-      usefulPeersSize: 5000,
-      metadataFetchingCacheSize: 1000
-    };
-    return new CacheManager(cacheConfig, errorHandler);
-  }, true);
+  if (services.cacheManager) {
+    registerExternal('cacheManager', services.cacheManager);
+  } else {
+    container.register('cacheManager', () => {
+      const errorHandler = container.get<ErrorHandlerImpl>('errorHandler');
+      const cacheConfig = config.cache || {
+        fetchedTupleSize: 1000,
+        fetchedInfoHashSize: 5000,
+        findNodeCacheSize: 2000,
+        latestCalledPeersSize: 1000,
+        usefulPeersSize: 5000,
+        metadataFetchingCacheSize: 1000
+      };
+      return new CacheManager(cacheConfig, errorHandler);
+    }, true);
+  }
   
   // 注册对等节点管理器（单例）
   container.register('peerManager', () => {
@@ -192,8 +226,7 @@ export function createDefaultContainer(config: any): DIContainer {
     const peerConfig = config.peer || {};
     return new PeerManager({
       ...peerConfig,
-      enableErrorHandling: true,
-      enableMemoryMonitoring: true
+      enableErrorHandling: true
     } as any, null, cacheManager, errorHandler);
   }, true);
   
@@ -204,8 +237,7 @@ export function createDefaultContainer(config: any): DIContainer {
     const metadataConfig = config.metadata || {};
     return new MetadataManager({
       ...metadataConfig,
-      enableErrorHandling: true,
-      enableMemoryMonitoring: true
+      enableErrorHandling: true
     } as any, errorHandler, cacheManager);
   }, true);
   
@@ -217,8 +249,7 @@ export function createDefaultContainer(config: any): DIContainer {
     const dhtConfig = config.dht || {};
     return new DHTManager({
       ...dhtConfig,
-      enableErrorHandling: true,
-      enableMemoryMonitoring: true
+      enableErrorHandling: true
     } as any, errorHandler, peerManager, cacheManager);
   }, true);
   

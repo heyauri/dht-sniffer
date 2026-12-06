@@ -1,4 +1,3 @@
-//@ts-nocheck
 import { concat, text2arr } from '../uint8-util'
 import { getType } from './util'
 
@@ -8,7 +7,7 @@ import { getType } from './util'
  * @param  {Uint8Array|Array|String|Object|Number|Boolean} data
  * @return {Uint8Array}
  */
-function encode (data, buffer, offset) {
+function encode (data, buffer?, offset?) {
   const buffers = []
   let result = null
 
@@ -17,7 +16,7 @@ function encode (data, buffer, offset) {
   encode.bytes = result.length
 
   if (ArrayBuffer.isView(buffer)) {
-    buffer.set(result, offset)
+    (buffer as any).set(result, offset)
     return buffer
   }
 

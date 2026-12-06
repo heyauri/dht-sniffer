@@ -1,5 +1,5 @@
 import * as crypto from 'crypto';
-import * as DHT from '../dht/dht';
+import { DHTClient, DHTClientOptions } from '../dht/client';
 import { getNeighborId, isNodeId, parseNodes, shuffle } from '../utils';
 import { NetworkError } from '../types/error';
 import { ErrorHandlerImpl } from '../errors/error-handler';
@@ -34,6 +34,9 @@ const bootstrapNodes: Node[] = [
 export class DHTManager extends BaseManager {
   protected config: DHTManagerExtendedConfig;
   private peerManager: PeerManager;
+  private cacheManager: CacheManager;
+  private client: DHTClient | null;
+  // 原始 DHT 实例，仅用于兼容 getDHT() 公开 API
   private dht: any;
   private refreshInterval: NodeJS.Timeout | null;
   private announceInterval: NodeJS.Timeout | null;
@@ -53,6 +56,8 @@ export class DHTManager extends BaseManager {
 
   // findNode队列调度相关属性
   private findNodeQueue: Array<{ node: any, nodeId?: Buffer, timestamp: number }> = [];
+  // 队列中节点的去重集合，避免同一节点重复排队
+  private findNodeQueuedKeys: Set<string> = new Set();
   private isProcessingFindNodeQueue: boolean = false;
   private lastFindNodeTime: number = 0;
   private readonly findNodeInterval: number = 50; // 50ms间隔
@@ -78,8 +83,8 @@ export class DHTManager extends BaseManager {
       retryDelay: 1000
     }, config);
 
+    this.client = null;
     this.dht = null;
-    this._rpc = null;
     this.refreshInterval = null;
     this.announceInterval = null;
     this.memoryCleanupInterval = null;
@@ -102,7 +107,7 @@ export class DHTManager extends BaseManager {
           : undefined);
 
       // 创建DHT实例 - 只传递DHT类支持的参数
-      const dhtConfig = {
+      const dhtConfig: DHTClientOptions = {
         port: this.config.port,
         bootstrap,
         bootstrapNodes: this.config.bootstrapNodes,
@@ -113,8 +118,8 @@ export class DHTManager extends BaseManager {
         timeBucketOutdated: this.config.timeBucketOutdated
       };
 
-      this.dht = new DHT.DHT(dhtConfig);
-      this._rpc = this.dht._rpc;
+      this.client = new DHTClient(dhtConfig);
+      this.dht = this.client.raw();
 
       // 设置事件监听
       this.setupEventListeners();
@@ -149,12 +154,14 @@ export class DHTManager extends BaseManager {
       this.clearPeriodicTasks();
 
       // 停止DHT
-      if (this.dht) {
-        this.dht.destroy();
+      if (this.client) {
+        this.client.destroy();
+        this.client = null;
         this.dht = null;
       }
 
       this.findNodeQueue = [];
+      this.findNodeQueuedKeys.clear();
       this.isProcessingFindNodeQueue = false;
 
       this.emit('stopped');
@@ -171,18 +178,18 @@ export class DHTManager extends BaseManager {
    * 设置事件监听器
    */
   public setupEventListeners(): void {
-    if (!this.dht) return;
+    if (!this.client) return;
 
     // 监听节点事件 - 参考用户提供的代码
-    this.dht.on('node', (node: any) => {
+    this.client.on('node', (node: any) => {
       // 增加对node的address和port的检查
       if (node && node.host && node.port) {
         this.latestReceive = new Date();
         this.emit('node', node);
 
         let nodeKey = `${node.host}:${node.port}`;
-        if (!this.cacheManager.findNodeCache?.get(nodeKey) &&
-          Math.random() > (this.dht._rpc?.pending?.length || 0) / 10 &&
+        if (!this.cacheManager.getFindNodeCache().get(nodeKey) &&
+          Math.random() > (this.client?.getPendingCount() || 0) / 10 &&
           this.peerManager.getNodeCount() < 400) {
           this.findNode(node, node.id);
         }
@@ -190,7 +197,7 @@ export class DHTManager extends BaseManager {
     });
 
     // 监听peer事件
-    this.dht.on('peer', (peer: any, infoHash: Buffer) => {
+    this.client.on('peer', (peer: any, infoHash: Buffer) => {
       // 增加对peer的address和port的检查
       if (peer && peer.host && peer.port) {
         this.latestReceive = new Date();
@@ -200,7 +207,7 @@ export class DHTManager extends BaseManager {
     });
 
     // 监听get_peers事件 - 参考用户提供的代码
-    this.dht.on('get_peers', (data: any) => {
+    this.client.on('get_peers', (data: any) => {
       // 增加对peer的address和port的检查
       if (data && data.peer && data.peer.host && data.peer.port) {
         this.latestReceive = new Date();
@@ -210,7 +217,7 @@ export class DHTManager extends BaseManager {
     });
 
     // 监听错误事件
-    this.dht.on('error', (error: Error) => {
+    this.client.on('error', (error: Error) => {
       const networkError = new NetworkError(
         `DHT error: ${error.message}`,
         { operation: 'dht_event', cause: error }
@@ -220,7 +227,7 @@ export class DHTManager extends BaseManager {
     });
 
     // 监听警告事件
-    this.dht.on('warning', (warning: string | Error) => {
+    this.client.on('warning', (warning: string | Error) => {
       const warningMessage = warning instanceof Error ? warning.message : warning;
 
       // 特殊处理已知的警告类型
@@ -267,21 +274,31 @@ export class DHTManager extends BaseManager {
     this.refreshInterval = setInterval(() => {
       this.refreshNodes();
     }, this.config.refreshPeriod);
+    this.refreshInterval.unref?.();
 
     // 定期announce
     this.announceInterval = setInterval(() => {
       // 使用固定的 infoHash 进行 announce：随机 infoHash 每次都找不到历史表，
       // 会触发一次完整 lookup，造成大量无效查询
       const defaultInfoHash = this.config.defaultInfoHash || this.announceInfoHash;
-      const defaultPort = this.config.defaultPort || 6881;
-      this.announce(defaultInfoHash, defaultPort);
+      let announcePort = this.config.defaultPort;
+      if (!announcePort) {
+        try {
+          announcePort = this.client && this.client.isListening() ? this.client.getAddress().port : 6881;
+        } catch {
+          announcePort = 6881;
+        }
+      }
+      this.announce(defaultInfoHash, announcePort);
     }, this.config.announcePeriod);
+    this.announceInterval.unref?.();
 
     // 定期内存清理
     if (this.config.enableMemoryMonitoring) {
       this.memoryCleanupInterval = setInterval(() => {
         this.performMemoryCleanup();
       }, this.config.cleanupInterval);
+      this.memoryCleanupInterval.unref?.();
     }
   }
 
@@ -309,12 +326,12 @@ export class DHTManager extends BaseManager {
    * 刷新节点
    */
   private refreshNodes(): void {
-    if (!this.dht || !this.isDHTRunning()) return;
+    if (!this.client || !this.isDHTRunning()) return;
 
     const operationKey = 'refreshNodes';
     this.executeWithRetry(async () => {
       // 更新节点列表
-      let nodes = this.dht._rpc.nodes.toArray();
+      let nodes = this.client!.getNodes();
       this.peerManager.updateNodes();
 
       // 随机打乱节点顺序
@@ -331,10 +348,10 @@ export class DHTManager extends BaseManager {
           const shouldCallFindNode = nodes.length < 5 ||
             (this.peerManager.shouldCallFindNode(node) &&
               nodes.length < 400 &&
-              Math.random() > (this.dht._rpc?.pending?.length || 0) / 12);
+              Math.random() > (this.client!.getPendingCount()) / 12);
 
           if (shouldCallFindNode) {
-            this.findNode(node, this.dht._rpc.id);
+            this.findNode(node, this.client!.nodeId);
           }
         });
 
@@ -343,7 +360,7 @@ export class DHTManager extends BaseManager {
 
       // 节点数量过少时重新引导
       if (nodes.length <= 3) {
-        this.dht._bootstrap(true);
+        this.client!.bootstrap(true);
       }
 
       // 处理元数据等待队列
@@ -400,7 +417,7 @@ export class DHTManager extends BaseManager {
 
     this.executeWithRetry(
       async () => {
-        this.dht!.announce(infoHash, port, (err: Error | null) => {
+        this.client!.announce(infoHash, port, (err: Error | null) => {
           if (err) {
             this.handleError('announce', err, { infoHash, port });
             if (callback) callback(err);
@@ -419,11 +436,18 @@ export class DHTManager extends BaseManager {
    * 查找节点 - 参考原始dht-sniffer实现，添加队列调度机制
    */
   findNode(node: any, nodeId?: Buffer): void {
-    if (!this.dht || !this.isDHTRunning()) return;
+    if (!this.client || !this.isDHTRunning()) return;
+    if (!node || !node.host || !node.port) return;
+
+    const nodeKey = `${node.host}:${node.port}`;
+    if (this.findNodeQueuedKeys.has(nodeKey)) return;
 
     // 队列满时丢弃最旧的请求，避免节点事件洪峰导致队列无界增长
     while (this.findNodeQueue.length >= this.maxFindNodeQueueSize) {
-      this.findNodeQueue.shift();
+      const dropped = this.findNodeQueue.shift();
+      if (dropped && dropped.node) {
+        this.findNodeQueuedKeys.delete(`${dropped.node.host}:${dropped.node.port}`);
+      }
     }
 
     // 将请求加入队列
@@ -432,6 +456,7 @@ export class DHTManager extends BaseManager {
       nodeId,
       timestamp: Date.now()
     });
+    this.findNodeQueuedKeys.add(nodeKey);
 
     // 如果队列处理器未运行，启动它
     if (!this.isProcessingFindNodeQueue) {
@@ -459,9 +484,15 @@ export class DHTManager extends BaseManager {
       // 检查是否达到间隔时间
       if (timeSinceLastFindNode >= this.findNodeInterval) {
         let request = this.findNodeQueue.shift(); // 先进先出
+        if (request && request.node) {
+          this.findNodeQueuedKeys.delete(`${request.node.host}:${request.node.port}`);
+        }
         // 丢弃积压过久的请求，避免处理早已失效的节点
         while (request && now - request.timestamp > 60000) {
           request = this.findNodeQueue.shift();
+          if (request && request.node) {
+            this.findNodeQueuedKeys.delete(`${request.node.host}:${request.node.port}`);
+          }
         }
         if (request) {
           this.executeFindNodeRequest(request.node, request.nodeId);
@@ -470,45 +501,33 @@ export class DHTManager extends BaseManager {
       }
 
       // 继续处理下一个请求
-      setTimeout(processNext, Math.max(0, this.findNodeInterval - timeSinceLastFindNode));
+      setTimeout(processNext, Math.max(0, this.findNodeInterval - timeSinceLastFindNode)).unref?.();
     };
 
     // 开始处理
-    setTimeout(processNext, 0);
+    setTimeout(processNext, 0).unref?.();
   }
 
   /**
    * 执行单个findNode请求
    */
   private executeFindNodeRequest(node: any, nodeId?: Buffer): void {
-    if (!this.dht || !this.isDHTRunning()) return;
+    if (!this.client || !this.isDHTRunning()) return;
 
     try {
       if (!this.peerManager.shouldCallFindNode(node)) return;
       this.peerManager.markNodeAsCalled(node);
       // 获取或生成目标ID：优先使用传入节点的邻居ID，否则使用随机目标以扩大节点覆盖
       const target = nodeId !== undefined && nodeId.length === 20
-        ? getNeighborId(nodeId, this.dht.nodeId)
+        ? getNeighborId(nodeId, this.client.nodeId)
         : crypto.randomBytes(20);
 
-      // 创建find_node消息
-      const message = {
-        t: crypto.randomBytes(4),
-        y: 'q',
-        q: 'find_node',
-        a: {
-          id: this.dht.nodeId,
-          target
-        }
-      };
-
-      // 发送查询
-      this.dht._rpc.query(node, message, (err: any, reply: any) => {
+      // 通过门面发送查询，业务层不再感知 k-rpc 消息结构
+      this.client.sendFindNode(node, target, (err: any, reply: any) => {
         try {
-          if (node && node.id && this.dht._rpc.nodes.get(node.id) && isNodeId(node.id, 20)) {
+          if (node && node.id && this.client && this.client.hasNode(node.id) && isNodeId(node.id, 20)) {
             if (err && (err.code === 'EUNEXPECTEDNODE' || err.code === 'ETIMEDOUT')) {
-              // k-rpc 没有 remove 方法，需要操作底层 k-bucket
-              this.dht._rpc.nodes.remove(node.id);
+              this.client.removeNode(node.id);
             }
           }
         } catch (e) {
@@ -540,10 +559,10 @@ export class DHTManager extends BaseManager {
    * 查找peers - 对应原始dht的lookup方法
    */
   lookup(infoHash: Buffer, callback?: (err: Error | null, totalNodes?: number) => void): void {
-    if (!this.dht || !this.isDHTRunning()) return;
+    if (!this.client || !this.isDHTRunning()) return;
 
     try {
-      this.dht.lookup(infoHash, (err: Error | null, totalNodes?: number) => {
+      this.client.lookup(infoHash, (err: Error | null, totalNodes?: number) => {
         if (err) {
           const networkError = new NetworkError(
             `DHT lookup failed for ${infoHash.toString('hex')}: ${err.message}`,
@@ -572,11 +591,11 @@ export class DHTManager extends BaseManager {
    * 获取peer
    */
   getPeers(infoHash: Buffer): void {
-    if (!this.dht || !this.isDHTRunning()) return;
+    if (!this.client || !this.isDHTRunning()) return;
 
     try {
       // DHT 类没有 getPeers 方法，get_peers 查询通过 lookup 完成
-      this.dht.lookup(infoHash);
+      this.client.lookup(infoHash);
       this.emit('getPeers', infoHash);
     } catch (error) {
       const networkError = new NetworkError(
@@ -591,14 +610,10 @@ export class DHTManager extends BaseManager {
    * 以 target 为目标发起 find_node 查询，收集距离 target 最近的节点
    */
   findNodesByTarget(target: Buffer): void {
-    if (!this.dht || !this.isDHTRunning() || !Buffer.isBuffer(target) || target.length !== 20) return;
+    if (!this.client || !this.isDHTRunning() || !Buffer.isBuffer(target) || target.length !== 20) return;
 
     try {
-      const rpc = this.dht._rpc;
-      rpc.closest(target, {
-        q: 'find_node',
-        a: { id: rpc.id, target }
-      }, null, () => {
+      this.client.queryClosest(target, () => {
         // 结果会通过 k-rpc 的 node 事件进入节点表
       });
       this.emit('findNodeTarget', target);
@@ -645,10 +660,10 @@ export class DHTManager extends BaseManager {
    * Bootstrap DHT网络
    */
   bootstrap(populate: boolean = true): void {
-    if (!this.dht || !this.isDHTRunning()) return;
+    if (!this.client || !this.isDHTRunning()) return;
 
     try {
-      this.dht._bootstrap(populate);
+      this.client.bootstrap(populate);
       if (this.config.enhanceBootstrap) {
         this.config.bootstrapNodes?.forEach(node => {
           this.findNode(node);
@@ -669,11 +684,11 @@ export class DHTManager extends BaseManager {
    * 刷新DHT网络
    */
   refresh(): void {
-    if (!this.dht || !this.isDHTRunning()) return;
+    if (!this.client || !this.isDHTRunning()) return;
 
     try {
       // DHT类没有refresh方法，使用bootstrap来刷新网络连接
-      this.dht._bootstrap(true);
+      this.client.bootstrap(true);
       this.emit('refresh');
     } catch (error) {
       const networkError = new NetworkError(
@@ -688,10 +703,10 @@ export class DHTManager extends BaseManager {
    * 添加节点
    */
   addNode(node: any): void {
-    if (!this.dht || !this.isDHTRunning()) return;
+    if (!this.client || !this.isDHTRunning()) return;
 
     try {
-      this.dht.addNode(node);
+      this.client.addNode(node);
       this.emit('addNode', node);
     } catch (error) {
       const networkError = new NetworkError(
@@ -706,10 +721,10 @@ export class DHTManager extends BaseManager {
    * 移除节点
    */
   removeNode(nodeId: Buffer): void {
-    if (!this.dht || !this.isDHTRunning()) return;
+    if (!this.client || !this.isDHTRunning()) return;
 
     try {
-      this.dht.removeNode(nodeId);
+      this.client.removeNode(nodeId);
       this.emit('removeNode', nodeId);
     } catch (error) {
       const networkError = new NetworkError(
@@ -724,22 +739,32 @@ export class DHTManager extends BaseManager {
    * 获取DHT统计信息
    */
   getDHTStats(): any {
-    const peerStats = this.peerManager.getStats();
+    const peerStats = {
+      ...this.peerManager.getStatsLite(),
+      ...this.peerManager.getPeerStats()
+    };
 
     return {
       isRunning: this.isDHTRunning(),
-      dht: this.dht ? {
-        nodes: this.dht._rpc?.nodes?.toArray().length || 0,
-        pendingCalls: this.dht._rpc ? this.dht._rpc.pending.length : 0,
-        listening: this.dht.listening || false,
-        destroyed: this.dht.destroyed || false
+      dht: this.client ? {
+        nodes: this.client.getNodes().length,
+        pendingCalls: this.client.getPendingCount(),
+        listening: this.client.isListening(),
+        destroyed: this.client.isDestroyed()
       } : null,
       ...peerStats
     };
   }
 
   /**
-   * 获取DHT实例
+   * 获取DHT传输层门面
+   */
+  getClient(): DHTClient | null {
+    return this.client;
+  }
+
+  /**
+   * 获取原始DHT实例（兼容旧 API）
    */
   getDHT(): any {
     return this.dht;
@@ -749,7 +774,7 @@ export class DHTManager extends BaseManager {
    * 检查是否正在运行
    */
   isDHTRunning(): boolean {
-    return this.dht !== null;
+    return this.client !== null;
   }
 
   /**
@@ -763,10 +788,10 @@ export class DHTManager extends BaseManager {
    * 获取DHT地址信息
    */
   address(): any {
-    if (!this.dht || !this.isDHTRunning()) return null;
+    if (!this.client || !this.isDHTRunning()) return null;
 
     try {
-      return this.dht.address();
+      return this.client.getAddress();
     } catch (error) {
       const networkError = new NetworkError(
         `Failed to get address: ${error instanceof Error ? error.message : String(error)}`,
@@ -781,7 +806,7 @@ export class DHTManager extends BaseManager {
    * 检查DHT是否准备好
    */
   isReady(): boolean {
-    return this.dht ? this.dht.ready || false : false;
+    return this.client ? this.client.isReady() : false;
   }
 
   /**
@@ -795,14 +820,14 @@ export class DHTManager extends BaseManager {
    * 检查 DHT 是否正在监听
    */
   isListening(): boolean {
-    return !!(this.dht && this.dht.listening);
+    return this.client ? this.client.isListening() : false;
   }
 
   /**
    * 监听端口
    */
   listen(port?: number, address?: string, callback?: () => void): void {
-    if (!this.dht) return;
+    if (!this.client) return;
 
     this.executeWithRetry(async () => {
       // 验证和转换参数类型
@@ -810,13 +835,13 @@ export class DHTManager extends BaseManager {
       const validatedAddress = typeof address === 'string' && address.trim() !== '' ? address.trim() : undefined;
 
       if (validatedPort && validatedAddress && callback) {
-        this.dht.listen(validatedPort, validatedAddress, callback);
+        this.client!.listen(validatedPort, validatedAddress, callback);
       } else if (validatedPort && callback) {
-        this.dht.listen(validatedPort, callback);
+        this.client!.listen(validatedPort, callback);
       } else if (validatedPort) {
-        this.dht.listen(validatedPort);
+        this.client!.listen(validatedPort);
       } else {
-        this.dht.listen();
+        this.client!.listen();
       }
       this.emit('listening');
     }, 'listen', { port, address });
@@ -859,15 +884,14 @@ export class DHTManager extends BaseManager {
       this.peerManager.cleanupOldNodes();
     }
 
-    // 清理DHT中的过期节点（k-bucket 需要遍历 toArray() 并使用 nodes.remove）
-    if (this.dht && this.dht._rpc && this.dht._rpc.nodes) {
-      const nodes = this.dht._rpc.nodes;
+    // 清理DHT中的过期节点
+    if (this.client) {
       const now = Date.now();
       const maxAge = 30 * 60 * 1000; // 30分钟
 
-      for (const node of nodes.toArray()) {
+      for (const node of this.client.getNodes()) {
         if (node.seen && (now - node.seen) > maxAge) {
-          nodes.remove(node.id);
+          this.client.removeNode(node.id);
         }
       }
     }
@@ -926,7 +950,7 @@ export class DHTManager extends BaseManager {
    */
   getStats(): ManagerStats & any {
     return {
-      ...super.getStats(),
+      ...this.getStatsLite(),
       ...this.getDHTStats()
     };
   }

@@ -1,5 +1,4 @@
 /*! ut_metadata. MIT License. WebTorrent LLC <https://webtorrent.io/opensource> */
-//@ts-nocheck
 import { EventEmitter } from 'events'
 import bencode from '../bencode'
 import BitField from 'bitfield'
@@ -13,10 +12,19 @@ const BITFIELD_GROW = 1E3
 const PIECE_LENGTH = 1 << 14 // 16 KiB
 
 export default class utMetadata extends EventEmitter {
-    static get name() {
-      return 'ut_metadata'
-    }
-    constructor (wire, metadata) {
+    // 运行期状态（原实现通过 //@ts-nocheck 跳过类型检查）
+    _wire: any
+    _fetching: boolean = false
+    _metadataComplete: boolean = false
+    _metadataSize: number | null = null
+    _remainingRejects: number | null = null
+    _bitfield: any
+    _infoHash: string | null = null
+    _numPieces: number = 0
+    metadata: any = null
+    name: string
+
+    constructor (wire, metadata?) {
       super()
 
       this._wire = wire
@@ -146,7 +154,7 @@ export default class utMetadata extends EventEmitter {
       return true
     }
 
-    _send (dict, trailer) {
+    _send (dict, trailer?) {
       let buf = bencode.encode(dict)
       if (ArrayBuffer.isView(trailer)) {
         buf = concat([buf, trailer])
@@ -159,7 +167,7 @@ export default class utMetadata extends EventEmitter {
     }
 
     _data (piece, buf, totalSize) {
-      const msg = { msg_type: 1, piece }
+      const msg: any = { msg_type: 1, piece }
       if (typeof totalSize === 'number') {
         msg.total_size = totalSize
       }

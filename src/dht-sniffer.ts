@@ -7,6 +7,7 @@ import { MetadataManager } from './core/metadata-manager';
 import { DHTManager } from './core/dht-manager';
 import { createDefaultContainer, DIContainer } from './core/container';
 import { ConfigValidatorManager } from './config/validator';
+import { normalizeSnifferConfig, NormalizedSnifferConfig } from './config/normalize';
 import { createDefaultEventBus, EventBus, EventTypes } from './core/event-bus';
 
 /**
@@ -25,6 +26,8 @@ export interface DHTSnifferConfig {
   downloadMaxTime?: number;
   ignoreFetched?: boolean;
   aggressiveLevel?: number;
+  blockPrivateAddresses?: boolean;
+  fetchedInfoHashStorePath?: string;
   errorHandler?: ErrorHandlerImpl;
   errorMonitor?: ErrorMonitor;
   errorMonitorConfig?: ErrorMonitorConfig;
@@ -45,6 +48,7 @@ export interface DHTSnifferConfig {
  */
 export class DHTSniffer extends EventEmitter {
   private config: DHTSnifferConfig;
+  private normalizedConfig: NormalizedSnifferConfig;
   private container: DIContainer;
   private configValidator: ConfigValidatorManager;
   private eventBus: EventBus;
@@ -72,7 +76,8 @@ export class DHTSniffer extends EventEmitter {
       refreshPeriod: 30000,
       announcePeriod: 30000,
       maximumParallelFetchingTorrent: 40,
-      maximumWaitingQueueSize: -1,
+      // 默认给队列一个上限，避免长时间运行时无限增长；设为 -1 可显式关闭限制
+      maximumWaitingQueueSize: 100000,
       downloadMaxTime: 20000,
       ignoreFetched: true,
       aggressiveLevel: 0,
@@ -92,14 +97,14 @@ export class DHTSniffer extends EventEmitter {
     this.lastRestartTime = 0;
     this.isShuttingDown = false;
 
-    // 将扁平配置转换为分组配置结构
-    const groupedConfig = this.transformConfigForValidation(this.config);
+    // 配置归一化（唯一的扁平→分组映射入口）
+    this.normalizedConfig = normalizeSnifferConfig(this.config);
 
     // 初始化架构组件
     this.initializeArchitectureComponents();
 
     // 使用分组配置初始化业务组件
-    this.initializeBusinessComponentsWithConfig(groupedConfig);
+    this.initializeBusinessComponentsWithConfig(this.normalizedConfig);
 
     // 设置事件监听
     this.setupEventListeners();
@@ -112,11 +117,8 @@ export class DHTSniffer extends EventEmitter {
     // 初始化配置验证器
     this.configValidator = new ConfigValidatorManager();
 
-    // 将扁平配置转换为分组配置结构进行验证
-    const groupedConfig = this.transformConfigForValidation(this.config);
-
-    // 验证配置（errorMonitorConfig 没有对应的验证器，不参与分组校验）
-    const { errorMonitorConfig: _errorMonitorConfig, ...validatableConfig } = groupedConfig;
+    // 验证配置（errorMonitorConfig/services 没有对应的验证器，不参与分组校验）
+    const { errorMonitorConfig: _errorMonitorConfig, services: _services, ...validatableConfig } = this.normalizedConfig;
     const validationResult = this.configValidator.validateAll(validatableConfig);
     const hasErrors = Object.values(validationResult).some(result => !result.isValid);
     if (hasErrors) {
@@ -135,9 +137,9 @@ export class DHTSniffer extends EventEmitter {
    * 使用分组配置初始化业务组件
    * @param groupedConfig 分组配置对象
    */
-  private initializeBusinessComponentsWithConfig(groupedConfig: any): void {
-    // 使用分组配置创建容器
-    this.container = createDefaultContainer(groupedConfig);
+  private initializeBusinessComponentsWithConfig(groupedConfig: NormalizedSnifferConfig): void {
+    // 使用分组配置与外部注入的服务创建容器
+    this.container = createDefaultContainer(groupedConfig, groupedConfig.services);
 
     // 从容器获取组件实例
     this.errorHandler = this.container.get<ErrorHandlerImpl>('errorHandler');
@@ -164,29 +166,13 @@ export class DHTSniffer extends EventEmitter {
    * 设置事件总线监听器
    */
   private setupEventBusListeners(): void {
-    // 监听DHT管理器事件
-    this.eventBus.subscribe(EventTypes.DHT.peerFound, (peerInfo: { peer: any; infoHash: Buffer }) => {
-      const { peer, infoHash } = peerInfo;
-      // 通过事件总线通知元数据管理器（高频事件不记录历史）
-      this.eventBus.publish(EventTypes.METADATA.queueRequest, { infoHash, peer }, { recordHistory: false });
-      // 转发到外部事件
-      this.emit('peer', peerInfo);
-    });
-
-    this.eventBus.subscribe(EventTypes.DHT.nodeFound, (node: any) => {
-      this.emit('node', node);
-    });
-
+    // 监听DHT管理器事件（高频的 peer/node/infoHash 走直连，见 setupManagerEventForwarding）
     this.eventBus.subscribe(EventTypes.DHT.error, (error: Error) => {
       this.emit('error', error);
     });
 
     this.eventBus.subscribe(EventTypes.DHT.warning, (warning: any) => {
       this.emit('warning', warning);
-    });
-
-    this.eventBus.subscribe(EventTypes.DHT.infoHashFound, (peerInfo: { infoHash: Buffer; peer: any }) => {
-      this.emit('infoHash', peerInfo);
     });
 
     // 监听元数据管理器事件
@@ -216,13 +202,15 @@ export class DHTSniffer extends EventEmitter {
    * 设置管理器事件转发
    */
   private setupManagerEventForwarding(): void {
-    // DHT管理器事件转发到事件总线（peer/node 为高频事件，不写入事件历史）
+    // 高频事件直接转发到外部，只有存在事件总线订阅者时才额外发布
     this.dhtManager.on('peer', (peerInfo: { peer: any; infoHash: Buffer }) => {
-      this.eventBus.publish(EventTypes.DHT.peerFound, peerInfo, { recordHistory: false });
+      this.emit('peer', peerInfo);
+      this.publishIfObserved(EventTypes.DHT.peerFound, peerInfo);
     });
 
     this.dhtManager.on('node', (node: any) => {
-      this.eventBus.publish(EventTypes.DHT.nodeFound, node, { recordHistory: false });
+      this.emit('node', node);
+      this.publishIfObserved(EventTypes.DHT.nodeFound, node);
     });
 
     this.dhtManager.on('error', (error: Error) => {
@@ -234,7 +222,8 @@ export class DHTSniffer extends EventEmitter {
     });
 
     this.dhtManager.on('infoHash', (peerInfo: { infoHash: Buffer; peer: any }) => {
-      this.eventBus.publish(EventTypes.DHT.infoHashFound, peerInfo, { recordHistory: false });
+      this.emit('infoHash', peerInfo);
+      this.publishIfObserved(EventTypes.DHT.infoHashFound, peerInfo);
     });
 
     // 元数据管理器事件转发到事件总线
@@ -245,6 +234,15 @@ export class DHTSniffer extends EventEmitter {
     this.metadataManager.on('metadataError', (errorInfo: any) => {
       this.eventBus.publish(EventTypes.METADATA.error, errorInfo);
     });
+  }
+
+  /**
+   * 仅在有外部订阅者时发布事件，避免高频事件的无谓开销
+   */
+  private publishIfObserved(event: string, data: any): void {
+    if (this.eventBus.hasSubscribers(event) || this.eventBus.listenerCount(event) > 0) {
+      this.eventBus.publish(event, data, { recordHistory: false });
+    }
   }
 
   /**
@@ -259,12 +257,15 @@ export class DHTSniffer extends EventEmitter {
       // 启动DHT管理器
       await this.dhtManager.start();
 
-      // 在DHT管理器启动后，设置PeerManager的DHT实例
-      const dhtInstance = this.dhtManager.getDHT();
-      this.peerManager.setDHT(dhtInstance);
+      // 在DHT管理器启动后，把传输层门面注入 PeerManager
+      const dhtClient = this.dhtManager.getClient();
+      this.peerManager.setDHT(dhtClient);
 
       this.isRunning = true;
       this.startTime = Date.now();
+
+      // 启动管理器定时任务（构造阶段不再占用定时器）
+      this.startManagerTimers();
 
       // 启动性能监控
       if (this.config.enablePerformanceMonitoring) {
@@ -305,6 +306,9 @@ export class DHTSniffer extends EventEmitter {
       this.stopPerformanceMonitoring();
       this.stopHealthCheck();
 
+      // 暂停管理器定时任务
+      this.stopManagerTimers();
+
       // 停止DHT管理器
       await this.dhtManager.stop();
 
@@ -324,6 +328,26 @@ export class DHTSniffer extends EventEmitter {
   }
 
   /**
+   * 启动所有管理器的定时任务
+   */
+  private startManagerTimers(): void {
+    this.dhtManager.startTimers();
+    this.peerManager.startTimers();
+    this.metadataManager.startTimers();
+    this.cacheManager.startTimers();
+  }
+
+  /**
+   * 停止所有管理器的定时任务
+   */
+  private stopManagerTimers(): void {
+    this.dhtManager.stopTimers();
+    this.peerManager.stopTimers();
+    this.metadataManager.stopTimers();
+    this.cacheManager.stopTimers();
+  }
+
+  /**
    * 清理架构组件
    */
   private async cleanupArchitectureComponents(): Promise<void> {
@@ -331,8 +355,8 @@ export class DHTSniffer extends EventEmitter {
       // 清理事件总线
       this.eventBus.clearAllSubscriptions();
 
-      // 清理依赖注入容器
-      this.container.clear();
+      // 清理依赖注入容器（等待异步管理器销毁）
+      await this.container.clear();
 
       // 清理配置验证器
       // ConfigValidatorManager没有clear方法，跳过清理
@@ -389,6 +413,13 @@ export class DHTSniffer extends EventEmitter {
    */
   exportPeers(): any[] {
     return this.dhtManager.exportPeers();
+  }
+
+  /**
+   * 导出曾成功提供元数据的 useful peers
+   */
+  exportUsefulPeers(): any[] {
+    return this.peerManager.exportUsefulPeers();
   }
 
   /**
@@ -530,95 +561,6 @@ export class DHTSniffer extends EventEmitter {
   }
 
   /**
-   * 将扁平配置转换为分组配置结构用于验证
-   * @param config 扁平配置对象
-   * @returns 分组配置对象
-   */
-  private transformConfigForValidation(config: any): any {
-    const groupedConfig: any = {
-      dht: {},
-      metadata: {},
-      cache: {},
-      peer: {},
-      error: {}
-    };
-
-    // DHT相关配置
-    if (config.port !== undefined) groupedConfig.dht.port = config.port;
-    if (config.address !== undefined) groupedConfig.dht.address = config.address;
-    if (config.nodesMaxSize !== undefined) groupedConfig.dht.nodesMaxSize = config.nodesMaxSize;
-    if (config.refreshPeriod !== undefined) groupedConfig.dht.refreshPeriod = config.refreshPeriod;
-    if (config.announcePeriod !== undefined) groupedConfig.dht.announcePeriod = config.announcePeriod;
-    if (config.bootstrap !== undefined) groupedConfig.dht.bootstrap = config.bootstrap;
-    if (config.bootstrapNodes !== undefined) groupedConfig.dht.bootstrapNodes = config.bootstrapNodes;
-
-    // 元数据相关配置
-    if (config.maximumParallelFetchingTorrent !== undefined) groupedConfig.metadata.maximumParallelFetchingTorrent = config.maximumParallelFetchingTorrent;
-    if (config.maximumWaitingQueueSize !== undefined) groupedConfig.metadata.maximumWaitingQueueSize = config.maximumWaitingQueueSize;
-    if (config.downloadMaxTime !== undefined) groupedConfig.metadata.downloadMaxTime = config.downloadMaxTime;
-    if (config.ignoreFetched !== undefined) groupedConfig.metadata.ignoreFetched = config.ignoreFetched;
-    if (config.aggressiveLevel !== undefined) groupedConfig.metadata.aggressiveLevel = config.aggressiveLevel;
-
-    // 缓存相关配置：支持通过 cacheConfig 自定义
-    const cacheConfig = config.cacheConfig || {};
-    groupedConfig.cache = { ...cacheConfig };
-
-    // 确保缓存配置包含必需的参数
-    groupedConfig.cache.fetchedTupleSize = cacheConfig.fetchedTupleSize || 1000;
-    groupedConfig.cache.fetchedInfoHashSize = cacheConfig.fetchedInfoHashSize || 5000;
-    groupedConfig.cache.findNodeCacheSize = cacheConfig.findNodeCacheSize || 2000;
-    groupedConfig.cache.latestCalledPeersSize = cacheConfig.latestCalledPeersSize || 1000;
-    groupedConfig.cache.usefulPeersSize = cacheConfig.usefulPeersSize || 5000;
-    groupedConfig.cache.metadataFetchingCacheSize = cacheConfig.metadataFetchingCacheSize || 1000;
-
-    // 对等节点相关配置
-    if (config.maxNodes !== undefined) groupedConfig.peer.maxNodes = config.maxNodes;
-
-    // 错误处理相关配置
-    if (config.enableErrorHandling !== undefined) groupedConfig.error.enableErrorHandling = config.enableErrorHandling;
-    if (config.maxErrorHistory !== undefined) groupedConfig.error.maxErrorHistory = config.maxErrorHistory;
-    if (config.errorMonitorConfig !== undefined) groupedConfig.errorMonitorConfig = config.errorMonitorConfig;
-
-    // 系统相关配置
-    if (config.enablePerformanceMonitoring !== undefined) {
-      groupedConfig.dht.enablePerformanceMonitoring = config.enablePerformanceMonitoring;
-      groupedConfig.metadata.enablePerformanceMonitoring = config.enablePerformanceMonitoring;
-    }
-    if (config.performanceMonitoringInterval !== undefined) {
-      groupedConfig.dht.performanceMonitoringInterval = config.performanceMonitoringInterval;
-      groupedConfig.metadata.performanceMonitoringInterval = config.performanceMonitoringInterval;
-    }
-    if (config.enableHealthCheck !== undefined) {
-      groupedConfig.dht.enableHealthCheck = config.enableHealthCheck;
-      groupedConfig.metadata.enableHealthCheck = config.enableHealthCheck;
-    }
-    if (config.healthCheckInterval !== undefined) {
-      groupedConfig.dht.healthCheckInterval = config.healthCheckInterval;
-      groupedConfig.metadata.healthCheckInterval = config.healthCheckInterval;
-    }
-    if (config.gracefulShutdownTimeout !== undefined) {
-      groupedConfig.dht.gracefulShutdownTimeout = config.gracefulShutdownTimeout;
-      groupedConfig.metadata.gracefulShutdownTimeout = config.gracefulShutdownTimeout;
-    }
-    if (config.maxMemoryUsage !== undefined) {
-      groupedConfig.dht.memoryThreshold = config.maxMemoryUsage;
-      groupedConfig.metadata.memoryThreshold = config.maxMemoryUsage;
-      groupedConfig.cache.memoryThreshold = config.maxMemoryUsage;
-      groupedConfig.peer.memoryThreshold = config.maxMemoryUsage;
-    }
-    if (config.enableAutoRestart !== undefined) {
-      groupedConfig.dht.enableAutoRestart = config.enableAutoRestart;
-      groupedConfig.metadata.enableAutoRestart = config.enableAutoRestart;
-    }
-    if (config.restartDelay !== undefined) {
-      groupedConfig.dht.restartDelay = config.restartDelay;
-      groupedConfig.metadata.restartDelay = config.restartDelay;
-    }
-
-    return groupedConfig;
-  }
-
-  /**
    * 获取事件总线
    */
   getEventBus(): EventBus {
@@ -666,6 +608,7 @@ export class DHTSniffer extends EventEmitter {
       // 通过事件总线发布性能统计
       this.eventBus.publish(EventTypes.SYSTEM.performanceStats, performanceStats);
     }, this.config.performanceMonitoringInterval);
+    this.performanceMonitoringInterval.unref?.();
   }
 
   /**
@@ -701,6 +644,7 @@ export class DHTSniffer extends EventEmitter {
         this.errorHandler.handleError(error as Error, { operation: 'DHTSniffer.healthCheck' });
       }
     }, this.config.healthCheckInterval);
+    this.healthCheckInterval.unref?.();
   }
 
   /**

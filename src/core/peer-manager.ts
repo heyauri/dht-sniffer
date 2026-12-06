@@ -1,9 +1,10 @@
 import { ErrorHandlerImpl } from '../errors/error-handler';
 import { ValidationError, ErrorType } from '../types/error';
-import { Peer, Node, PeerManagerConfig } from '../types/dht';
+import { Peer, PeerManagerConfig } from '../types/dht';
 import { getPeerKey } from '../utils/dht-utils';
 import { shuffle } from '../utils/array-utils';
 import { BaseManager, BaseManagerConfig, ManagerStats } from './base-manager';
+import { NodeTable } from './node-table';
 
 /**
  * 节点管理器配置接口
@@ -15,19 +16,15 @@ export interface PeerManagerExtendedConfig extends PeerManagerConfig, BaseManage
  * Peer管理器 - 负责管理DHT节点和peer
  */
 export class PeerManager extends BaseManager {
-  private nodes: Peer[];
-  private nodesDict: Record<string, number>;
   protected config: PeerManagerExtendedConfig;
   private dht: any;
-  private rpc: any;
   private cacheManager: any;
-  private nodeCreationTimes: Map<string, number>;
+  private nodeTable: NodeTable;
 
   constructor(config: PeerManagerExtendedConfig, dht: any, cacheManager: any, errorHandler?: ErrorHandlerImpl) {
     super(config, errorHandler);
 
     this.dht = dht;
-    this.rpc = dht?._rpc;
     this.cacheManager = cacheManager;
 
     // 合并节点相关默认配置，缺少这些值会导致 find_node 永远不触发
@@ -39,9 +36,10 @@ export class PeerManager extends BaseManager {
       maxNodeAge: 24 * 60 * 60 * 1000
     }, config);
 
-    this.nodes = [];
-    this.nodesDict = {};
-    this.nodeCreationTimes = new Map();
+    this.nodeTable = new NodeTable(
+      this.config.maxNodes,
+      this.config.maxNodeAge || 24 * 60 * 60 * 1000
+    );
   }
 
   /**
@@ -54,7 +52,7 @@ export class PeerManager extends BaseManager {
     }
 
     const peerKey = getPeerKey(peer);
-    if (!this.nodesDict[peerKey]) {
+    if (!this.nodeTable.has(peer)) {
       try {
         if (this.dht && typeof this.dht.addNode === 'function') {
           this.dht.addNode({ host: peer.host, port: peer.port });
@@ -81,13 +79,13 @@ export class PeerManager extends BaseManager {
     try {
       const usefulPeers = this.cacheManager.getUsefulPeers();
       const peers = shuffle([...usefulPeers.values()]);
-      const pendingCount = this.rpc?.pending?.length || 0;
+      const pendingCount = this.getPendingCount();
 
       for (const entry of peers) {
         // 缓存中保存的是 {peer, infoHash} 结构
         const peer = entry && entry.peer;
         if (!peer) continue;
-        if (Math.random() > Math.min(0.99, (pendingCount / 50 + this.nodes.length / 500))) {
+        if (Math.random() > Math.min(0.99, (pendingCount / 50 + this.nodeTable.size / 500))) {
           this.importPeer(peer);
         }
       }
@@ -118,20 +116,14 @@ export class PeerManager extends BaseManager {
    * 更新节点列表
    */
   updateNodes(): void {
-    if (!this.dht || !this.dht._rpc || !this.dht._rpc.nodes) {
-      this.handleError('updateNodes', new ValidationError('DHT RPC not available', { operation: 'updateNodes' }), { errorType: ErrorType.VALIDATION });
+    if (!this.dht) {
+      this.handleError('updateNodes', new ValidationError('DHT client not available', { operation: 'updateNodes' }), { errorType: ErrorType.VALIDATION });
       return;
     }
 
     try {
-      const nodes = this.dht._rpc.nodes.toArray();
-      this.nodes = nodes;
-      this.nodesDict = nodes.reduce((prev: Record<string, number>, curr: Peer) => {
-        prev[getPeerKey(curr)] = 1;
-        return prev;
-      }, {});
-
-      shuffle(this.nodes);
+      this.nodeTable.replace(this.getAllNodes());
+      this.nodeTable.shuffle();
     } catch (error) {
       this.handleError('updateNodes', error, { errorType: ErrorType.NETWORK });
     }
@@ -141,21 +133,21 @@ export class PeerManager extends BaseManager {
    * 获取节点数量
    */
   getNodeCount(): number {
-    return this.nodes.length;
+    return this.nodeTable.size;
   }
 
   /**
    * 获取节点字典
    */
   getNodesDict(): Record<string, number> {
-    return { ...this.nodesDict };
+    return this.nodeTable.getNodesDict();
   }
 
   /**
    * 获取所有节点
    */
   getNodes(): Peer[] {
-    return [...this.nodes];
+    return this.nodeTable.getNodes();
   }
 
   /**
@@ -163,23 +155,23 @@ export class PeerManager extends BaseManager {
    */
   shouldExpandNodes(lastReceiveTime: Date): boolean {
     const timeDiff = Date.now() - lastReceiveTime.getTime();
-    return this.nodes.length < 5 || timeDiff > this.config.nodeRefreshTime;
+    return this.nodeTable.size < 5 || timeDiff > this.config.nodeRefreshTime;
   }
 
   /**
    * 检查是否需要调用findNode
    */
-  shouldCallFindNode(node: Node): boolean {
+  shouldCallFindNode(node: Peer): boolean {
     const nodeKey = `${node.host}:${node.port}`;
     const findNodeCache = this.cacheManager.getFindNodeCache();
     const latestCalledPeers = this.cacheManager.getLatestCalledPeers();
 
-    const pendingCount = this.rpc?.pending?.length || 0;
+    const pendingCount = this.getPendingCount();
 
     return !findNodeCache.get(nodeKey) &&
       !latestCalledPeers.get(nodeKey) &&
       Math.random() > this.config.findNodeProbability + pendingCount / 10 &&
-      this.nodes.length < this.config.maxNodes;
+      this.nodeTable.size < this.config.maxNodes;
   }
 
   /**
@@ -198,7 +190,7 @@ export class PeerManager extends BaseManager {
    * 检查节点数量是否过少
    */
   isNodeCountCritical(): boolean {
-    return this.nodes.length <= 3;
+    return this.nodeTable.size <= 3;
   }
 
   /**
@@ -206,7 +198,28 @@ export class PeerManager extends BaseManager {
    */
   setDHT(dht: any): void {
     this.dht = dht;
-    this.rpc = dht?._rpc;
+  }
+
+  /**
+   * 获取 DHT 待处理请求数（兼容 DHTClient 与旧 DHT 实例）
+   */
+  private getPendingCount(): number {
+    if (!this.dht) return 0;
+    if (typeof this.dht.getPendingCount === 'function') {
+      return this.dht.getPendingCount();
+    }
+    return this.dht._rpc?.pending?.length || 0;
+  }
+
+  /**
+   * 获取 DHT 节点列表（兼容 DHTClient 与旧 DHT 实例）
+   */
+  private getAllNodes(): Peer[] {
+    if (!this.dht) return [];
+    if (typeof this.dht.getNodes === 'function') {
+      return this.dht.getNodes();
+    }
+    return this.dht._rpc?.nodes?.toArray() || [];
   }
 
   /**
@@ -214,12 +227,11 @@ export class PeerManager extends BaseManager {
    */
   cleanup(): void {
     try {
-      const before = this.nodes.length;
-      this.cleanupOldNodes();
+      const cleanedNodes = this.nodeTable.cleanup();
 
       this.emit('cleanupCompleted', {
-        remainingNodes: this.nodes.length,
-        cleanedNodes: before - this.nodes.length
+        remainingNodes: this.nodeTable.size,
+        cleanedNodes
       });
     } catch (error) {
       this.handleError('cleanup', error, { errorType: ErrorType.SYSTEM });
@@ -236,21 +248,7 @@ export class PeerManager extends BaseManager {
     }
 
     try {
-      const nodeKey = getPeerKey(node);
-      if (!this.nodesDict[nodeKey]) {
-        // 检查是否超过最大节点数限制
-        if (this.nodes.length >= this.config.maxNodes) {
-          this.cleanupOldNodes();
-        }
-
-        // 如果仍然超过限制，不添加新节点
-        if (this.nodes.length >= this.config.maxNodes) {
-          return;
-        }
-
-        this.nodes.push(node);
-        this.nodesDict[nodeKey] = 1; // 修改为简单标记，不使用数组索引
-        this.nodeCreationTimes.set(nodeKey, Date.now());
+      if (this.nodeTable.add(node)) {
         this.emit('node', node);
       }
     } catch (error) {
@@ -294,7 +292,7 @@ export class PeerManager extends BaseManager {
    */
   exportNodes(): Peer[] {
     // 增加对node的address和port的检查
-    return this.nodes.filter(node => node && node.host && node.port);
+    return this.nodeTable.getNodes().filter(node => node && node.host && node.port);
   }
 
 
@@ -359,7 +357,7 @@ export class PeerManager extends BaseManager {
    */
   getPeerStats() {
     return {
-      nodeCount: this.nodes.length,
+      nodeCount: this.nodeTable.size,
       peerCount: this.cacheManager.getPeerCount(),
       // 轻量统计，避免 stats 链路重复采集内存信息
       cacheStats: this.cacheManager.getCacheStats()
@@ -370,9 +368,7 @@ export class PeerManager extends BaseManager {
    * 清理节点数据
    */
   clearPeerData(): void {
-    this.nodes = [];
-    this.nodesDict = {};
-    this.nodeCreationTimes.clear();
+    this.nodeTable.clear();
     this.emit('peerDataCleared');
   }
 
@@ -380,34 +376,7 @@ export class PeerManager extends BaseManager {
    * 清理过期节点
    */
   public cleanupOldNodes(): void {
-    const now = Date.now();
-    const maxAge = this.config.maxNodeAge || 24 * 60 * 60 * 1000;
-
-    // 移除过期节点
-    this.nodes = this.nodes.filter((node, _index) => {
-      const nodeKey = getPeerKey(node);
-      const creationTime = this.nodeCreationTimes.get(nodeKey);
-
-      if (creationTime && (now - creationTime) > maxAge) {
-        delete this.nodesDict[nodeKey];
-        this.nodeCreationTimes.delete(nodeKey);
-        return false;
-      }
-      return true;
-    });
-
-    // 清理创建时间映射中的无效条目
-    for (const [nodeKey, creationTime] of this.nodeCreationTimes.entries()) {
-      if ((now - creationTime) > maxAge) {
-        this.nodeCreationTimes.delete(nodeKey);
-      }
-    }
-
-    // 重建节点字典
-    this.nodesDict = {};
-    this.nodes.forEach((node, index) => {
-      this.nodesDict[getPeerKey(node)] = index;
-    });
+    this.nodeTable.cleanup();
   }
 
   /**
@@ -446,7 +415,7 @@ export class PeerManager extends BaseManager {
    */
   getStats(): ManagerStats & any {
     return {
-      ...super.getStats(),
+      ...this.getStatsLite(),
       ...this.getPeerStats()
     };
   }

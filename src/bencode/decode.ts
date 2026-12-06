@@ -1,4 +1,3 @@
-//@ts-nocheck
 import { arr2text, text2arr, arr2hex } from '../uint8-util'
 
 const INTEGER_START = 0x69 // 'i'
@@ -57,7 +56,7 @@ function getIntFromBuffer (buffer, start, end) {
  * @param  {String} encoding (optional)
  * @return {Object|Array|Uint8Array|String|Number}
  */
-function decode (data, start, end, encoding) {
+function decode (data, start?, end?, encoding?) {
   if (data == null || data.length === 0) {
     return null
   }
@@ -77,7 +76,7 @@ function decode (data, start, end, encoding) {
 
   decode.data = !(ArrayBuffer.isView(data))
     ? text2arr(data)
-    : new Uint8Array(data.slice(start, end))
+    : new Uint8Array((data as any).slice(start, end))
 
   decode.bytes = decode.data.length
 

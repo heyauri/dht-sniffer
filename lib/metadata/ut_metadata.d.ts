@@ -1,0 +1,30 @@
+import { EventEmitter } from 'events';
+export default class utMetadata extends EventEmitter {
+    _wire: any;
+    _fetching: boolean;
+    _metadataComplete: boolean;
+    _metadataSize: number | null;
+    _remainingRejects: number | null;
+    _bitfield: any;
+    _infoHash: string | null;
+    _numPieces: number;
+    metadata: any;
+    name: string;
+    constructor(wire: any, metadata?: any);
+    onHandshake(infoHash: any, peerId: any, extensions: any): void;
+    onExtendedHandshake(handshake: any): boolean;
+    onMessage(buf: any): void;
+    fetch(): void;
+    cancel(): void;
+    setMetadata(metadata: any): Promise<boolean>;
+    _send(dict: any, trailer?: any): void;
+    _request(piece: any): void;
+    _data(piece: any, buf: any, totalSize: any): void;
+    _reject(piece: any): void;
+    _onRequest(piece: any): void;
+    _onData(piece: any, buf: any, totalSize: any): void;
+    _onReject(piece: any): void;
+    _requestPieces(): void;
+    _checkDone(): Promise<void>;
+    _failedMetadata(): void;
+}

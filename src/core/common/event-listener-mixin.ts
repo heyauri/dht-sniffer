@@ -1,5 +1,6 @@
 import { ErrorHandlerImpl } from '../../errors/error-handler';
 import { ErrorType } from '../../types/error';
+import { ErrorHandlingEventEmitter } from './error-handling-mixin';
 
 /**
  * 事件监听器配置接口
@@ -24,139 +25,143 @@ export interface EventListenerMixin {
   safeEmit(event: string, ...args: any[]): boolean;
 }
 
+interface ListenerInfo {
+  handler: (...args: any[]) => void;
+  errorHandler?: ErrorHandlerImpl;
+  errorContext?: any;
+  priority?: number;
+}
+
 /**
- * 事件监听器混入实现
+ * 事件监听器基类（命名类替代原匿名 mixin，便于生成类型声明）
  */
-export function withEventListeners<T extends new (...args: any[]) => any>(Base: T) {
-  return class extends Base implements EventListenerMixin {
-    private eventListeners: Map<string, Array<{ handler: (...args: any[]) => void; errorHandler?: ErrorHandlerImpl; errorContext?: any; priority?: number }>> = new Map();
+export class EventListenerEventEmitter extends ErrorHandlingEventEmitter implements EventListenerMixin {
+  private eventListeners: Map<string, ListenerInfo[]> = new Map();
 
-    /**
-     * 设置事件监听器（子类实现具体逻辑）
-     */
-    setupEventListeners(): void {
-      // 子类实现具体的事件监听器设置
+  /**
+   * 设置事件监听器（子类实现具体逻辑）
+   */
+  setupEventListeners(): void {
+    // 子类实现具体的事件监听器设置
+  }
+
+  /**
+   * 添加事件监听器
+   */
+  addEventListener(config: EventListenerConfig): void {
+    const { event, handler, errorHandler, errorContext, once = false, priority = 0 } = config;
+
+    if (!this.eventListeners.has(event)) {
+      this.eventListeners.set(event, []);
     }
 
-    /**
-     * 添加事件监听器
-     */
-    addEventListener(config: EventListenerConfig): void {
-      const { event, handler, errorHandler, errorContext, once = false, priority = 0 } = config;
-      
-      if (!this.eventListeners.has(event)) {
-        this.eventListeners.set(event, []);
-      }
-      
-      const listenerInfo = { handler, errorHandler, errorContext };
-      const listeners = this.eventListeners.get(event)!;
-      
-      if (priority !== 0) {
-        // 按优先级插入
-        let inserted = false;
-        for (let i = 0; i < listeners.length; i++) {
-          if ((listeners[i] as any).priority < priority) {
-            listeners.splice(i, 0, { ...listenerInfo, priority });
-            inserted = true;
-            break;
-          }
+    const listenerInfo: ListenerInfo = { handler, errorHandler, errorContext };
+    const listeners = this.eventListeners.get(event)!;
+
+    if (priority !== 0) {
+      // 按优先级插入
+      let inserted = false;
+      for (let i = 0; i < listeners.length; i++) {
+        if ((listeners[i].priority || 0) < priority) {
+          listeners.splice(i, 0, { ...listenerInfo, priority });
+          inserted = true;
+          break;
         }
-        if (!inserted) {
-          listeners.push({ ...listenerInfo, priority });
-        }
-      } else {
-        listeners.push(listenerInfo);
       }
-      
-      // 添加到EventEmitter
-      if (once) {
-        this.once(event, this.createSafeHandler(handler, errorHandler, errorContext));
-      } else {
-        this.on(event, this.createSafeHandler(handler, errorHandler, errorContext));
+      if (!inserted) {
+        listeners.push({ ...listenerInfo, priority });
       }
+    } else {
+      listeners.push(listenerInfo);
     }
 
-    /**
-     * 移除事件监听器
-     */
-    removeEventListener(event: string, handler: (...args: any[]) => void): void {
-      const listeners = this.eventListeners.get(event);
-      if (listeners) {
-        const index = listeners.findIndex(l => l.handler === handler);
-        if (index !== -1) {
-          listeners.splice(index, 1);
-          this.off(event, handler);
-        }
+    // 添加到EventEmitter
+    if (once) {
+      this.once(event, this.createSafeHandler(handler, errorHandler, errorContext));
+    } else {
+      this.on(event, this.createSafeHandler(handler, errorHandler, errorContext));
+    }
+  }
+
+  /**
+   * 移除事件监听器
+   */
+  removeEventListener(event: string, handler: (...args: any[]) => void): void {
+    const listeners = this.eventListeners.get(event);
+    if (listeners) {
+      const index = listeners.findIndex(l => l.handler === handler);
+      if (index !== -1) {
+        listeners.splice(index, 1);
+        this.off(event, handler);
       }
     }
+  }
 
-    /**
-     * 移除所有事件监听器
-     */
-    removeAllEventListeners(): void {
-      for (const [event, listeners] of this.eventListeners) {
-        for (const { handler } of listeners) {
-          this.off(event, handler);
-        }
+  /**
+   * 移除所有事件监听器
+   */
+  removeAllEventListeners(): void {
+    for (const [event, listeners] of this.eventListeners) {
+      for (const { handler } of listeners) {
+        this.off(event, handler);
       }
-      this.eventListeners.clear();
     }
+    this.eventListeners.clear();
+  }
 
-    /**
-     * 安全地发射事件
-     */
-    safeEmit(event: string, ...args: any[]): boolean {
+  /**
+   * 安全地发射事件
+   */
+  safeEmit(event: string, ...args: any[]): boolean {
+    try {
+      return this.emit(event, ...args);
+    } catch (error) {
+      console.error(`Error emitting event '${event}':`, error);
+      return false;
+    }
+  }
+
+  /**
+   * 创建安全的处理器
+   */
+  private createSafeHandler(
+    handler: (...args: any[]) => void,
+    errorHandler?: ErrorHandlerImpl,
+    errorContext?: any
+  ): (...args: any[]) => void {
+    return (...args: any[]) => {
       try {
-        return this.emit(event, ...args);
+        handler(...args);
       } catch (error) {
-        console.error(`Error emitting event '${event}':`, error);
-        return false;
-      }
-    }
-
-    /**
-     * 创建安全的处理器
-     */
-    private createSafeHandler(
-      handler: (...args: any[]) => void,
-      errorHandler?: ErrorHandlerImpl,
-      errorContext?: any
-    ): (...args: any[]) => void {
-      return (...args: any[]) => {
-        try {
-          handler(...args);
-        } catch (error) {
-          if (errorHandler) {
-            errorHandler.handleError(error as Error, {
-              event,
-              handler: handler.name || 'anonymous',
-              ...errorContext,
-              errorType: ErrorType.SYSTEM
-            });
-          } else {
-            console.error(`Error in event handler for '${event}':`, error);
-          }
+        if (errorHandler) {
+          errorHandler.handleError(error as Error, {
+            handler: handler.name || 'anonymous',
+            ...errorContext,
+            errorType: ErrorType.SYSTEM
+          });
+        } else {
+          console.error(`Error in event handler '${handler.name || 'anonymous'}':`, error);
         }
-      };
-    }
-
-    /**
-     * 批量设置事件监听器
-     */
-    setupBatchEventListeners(configs: EventListenerConfig[]): void {
-      configs.forEach(config => this.addEventListener(config));
-    }
-
-    /**
-     * 获取事件监听器数量
-     */
-    getEventListenerCount(event?: string): number {
-      if (event) {
-        return this.eventListeners.get(event)?.length || 0;
       }
-      return Array.from(this.eventListeners.values()).reduce((total, listeners) => total + listeners.length, 0);
+    };
+  }
+
+  /**
+   * 批量设置事件监听器
+   */
+  setupBatchEventListeners(configs: EventListenerConfig[]): void {
+    configs.forEach(config => this.addEventListener(config));
+  }
+
+  /**
+   * 获取事件监听器数量
+   */
+  getEventListenerCount(event?: string): number {
+    if (event) {
+      return this.eventListeners.get(event)?.length || 0;
     }
-  };
+    return Array.from(this.eventListeners.values()).reduce((total, listeners) => total + listeners.length, 0);
+  }
 }
 
 /**
@@ -234,7 +239,7 @@ export class EventListenerFactory {
 
   /**
    * 创建重试监听器配置
-     */
+   */
   static createRetryListener(
     _errorHandler: ErrorHandlerImpl,
     managerName: string

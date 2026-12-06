@@ -3,7 +3,6 @@
  *  -> add emit data
  */
 
-//@ts-nocheck
 import { EventEmitter } from 'events'
 import * as bencode from '../bencode'
 import Debug from 'debug'
@@ -21,7 +20,27 @@ const ROTATE_INTERVAL = 5 * 60 * 1000 // rotate secrets every 5 minutes
 const BUCKET_OUTDATED_TIMESPAN = 15 * 60 * 1000 // check nodes in bucket in 15 minutes old buckets
 
 class DHT extends EventEmitter {
-    constructor(opts = {}) {
+    // 运行期状态（原实现通过 //@ts-nocheck 跳过类型检查）
+    _tables: any
+    _values: any
+    _peers: any
+    _secrets: Buffer[] | null
+    _hash: (data: any, format?: any, algo?: any) => any
+    _hashLength: number
+    _rpc: any
+    _verify: any
+    _host: string | null
+    _interval: any
+    _runningBucketCheck: boolean
+    _bucketCheckTimeout: any
+    _bucketOutdatedTimeSpan: number
+    listening: boolean
+    destroyed: boolean
+    nodeId: Buffer
+    nodes: any
+    ready?: boolean
+
+    constructor(opts: any = {}) {
         super()
 
         this._tables = new LRUCache({ ttl: ROTATE_INTERVAL, max: opts.maxTables || 1000 });
@@ -44,6 +63,7 @@ class DHT extends EventEmitter {
         this._verify = opts.verify || null
         this._host = opts.host || null
         this._interval = setInterval(rotateSecrets, ROTATE_INTERVAL)
+        if (this._interval.unref) this._interval.unref()
         this._runningBucketCheck = false
         this._bucketCheckTimeout = null
         this._bucketOutdatedTimeSpan = opts.timeBucketOutdated || BUCKET_OUTDATED_TIMESPAN
@@ -147,6 +167,7 @@ class DHT extends EventEmitter {
             if (!self._runningBucketCheck || self.destroyed) return
             const nextTimeout = Math.floor(Math.random() * interval + interval / 2)
             self._bucketCheckTimeout = setTimeout(checkBucket, nextTimeout)
+            if (self._bucketCheckTimeout.unref) self._bucketCheckTimeout.unref()
         }
     }
 
@@ -247,10 +268,9 @@ class DHT extends EventEmitter {
     }
 
     toJSON() {
-        const self = this
         const values = {}
-        Object.keys(this._values.cache).forEach(key => {
-            const value = self._values.cache[key].value
+        // lru-cache v11 不再暴露内部的 .cache 字段，改用迭代器
+        for (const [key, value] of this._values.entries()) {
             values[key] = {
                 v: value.v.toString('hex'),
                 id: value.id.toString('hex')
@@ -258,7 +278,7 @@ class DHT extends EventEmitter {
             if (value.seq != null) values[key].seq = value.seq
             if (value.sig != null) values[key].sig = value.sig.toString('hex')
             if (value.k != null) values[key].k = value.k.toString('hex')
-        })
+        }
         return {
             nodes: this._rpc.nodes.toArray().map(toNode),
             values
@@ -308,7 +328,7 @@ class DHT extends EventEmitter {
         const table = this._tables.get(key.toString('hex'))
         if (!table) return this._preput(key, opts, cb)
 
-        const message = {
+        const message: any = {
             q: 'put',
             a: {
                 id: this._rpc.id,
@@ -553,7 +573,7 @@ class DHT extends EventEmitter {
 
         this.emit('get_peers', { infoHash: Buffer.from(infoHash), peer: { host, port: peer.port } });
 
-        const r = { id: this._rpc.id, token: this._generateToken(host) }
+        const r: any = { id: this._rpc.id, token: this._generateToken(host) }
         const peers = this._peers.get(infoHash.toString('hex'))
 
         if (peers.length) {
@@ -708,9 +728,9 @@ class DHT extends EventEmitter {
         }
     }
 
-    _debug() {
+    _debug(...debugArgs: any[]) {
         if (!debug.enabled) return
-        const args = [].slice.call(arguments)
+        const args = debugArgs
         args[0] = `[${this.nodeId.toString('hex').substring(0, 7)}] ${args[0]}`
         for (let i = 1; i < args.length; i++) {
             if (Buffer.isBuffer(args[i])) args[i] = args[i].toString('hex')
@@ -727,7 +747,7 @@ class DHT extends EventEmitter {
         return tokenBuffer.equals(tokenA) || tokenBuffer.equals(tokenB)
     }
 
-    _generateToken(host, secret) {
+    _generateToken(host, secret?) {
         if (!secret) secret = this._secrets[0]
         return this._hash(Buffer.concat([Buffer.from(host), secret]))
     }
@@ -749,7 +769,7 @@ function sha1(buf) {
 }
 
 function createGetResponse(id, token, value) {
-    const r = { id, token, v: value.v }
+    const r: any = { id, token, v: value.v }
     if (value.sig) {
         r.sig = value.sig
         r.k = value.k
@@ -792,7 +812,7 @@ function parseIp(buf, offset) {
 }
 
 function encodeSigData(msg) {
-    const ref = { seq: msg.seq || 0, v: msg.v }
+    const ref: any = { seq: msg.seq || 0, v: msg.v }
     if (msg.salt) ref.salt = msg.salt
     return bencode.encode(ref).slice(1, -1)
 }

@@ -3,14 +3,26 @@
     "version": "2.0.0",
     "description": "A dht sniffer based on node.js",
     "main": "lib/dht-sniffer.js",
+    "types": "lib/dht-sniffer.d.ts",
+    "exports": {
+        ".": {
+            "types": "./lib/dht-sniffer.d.ts",
+            "require": "./lib/dht-sniffer.js",
+            "default": "./lib/dht-sniffer.js"
+        },
+        "./package.json": "./package.json"
+    },
+    "files": [
+        "lib"
+    ],
     "scripts": {
         "build": "tsc",
-        "test": "tsc & node scripts/test.js",
+        "test": "tsc && node --test test",
         "prd": "pm2 start scripts/test.js --name dht --max-memory-restart 1000M",
         "stat": "node scripts/statistic.js"
     },
     "engines": {
-        "node": ">=12"
+        "node": ">=20"
     },
     "repository": {
         "type": "git",
@@ -45,7 +57,6 @@
         "simple-sha1": "^3.1.0",
         "streamx": "^2.22.1",
         "throughput": "^1.0.2",
-        "unordered-array-remove": "^1.0.2",
-        "ut_metadata": "^4.0.3"
+        "unordered-array-remove": "^1.0.2"
     }
 }

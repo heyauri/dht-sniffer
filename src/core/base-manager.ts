@@ -1,13 +1,12 @@
-import { EventEmitter } from 'events';
 import { ErrorHandlerImpl } from '../errors/error-handler';
 import { ErrorType } from '../types/error';
 import { RetryManager, RetryConfig } from './common/retry-manager';
 import { PerformanceMonitor, PerformanceMonitorConfig } from './common/performance-monitor';
 import { MemoryManager, MemoryManagerConfig } from './common/memory-manager';
 import { ConfigValidator, ValidationRule } from './common/config-validator';
-import { withConfigValidation, ConfigValidationMixin } from './common/config-mixin';
-import { withEventListeners, EventListenerMixin, EventListenerFactory } from './common/event-listener-mixin';
-import { withErrorHandling, ErrorHandlingMixin } from './common/error-handling-mixin';
+import { ConfigValidationEventEmitter, ConfigValidationMixin } from './common/config-mixin';
+import { EventListenerMixin, EventListenerFactory } from './common/event-listener-mixin';
+import { ErrorHandlingMixin } from './common/error-handling-mixin';
 
 /**
  * 管理器基础配置接口
@@ -43,12 +42,8 @@ export interface ManagerStats {
 /**
  * 基础管理器类 - 提供所有管理器的公共功能
  */
-export abstract class BaseManager extends withConfigValidation(
-  withEventListeners(
-    withErrorHandling(EventEmitter)
-  )
-) implements ConfigValidationMixin, EventListenerMixin, ErrorHandlingMixin {
-  protected errorHandler: ErrorHandlerImpl;
+export abstract class BaseManager extends ConfigValidationEventEmitter
+  implements ConfigValidationMixin, EventListenerMixin, ErrorHandlingMixin {
   protected config: BaseManagerConfig;
   protected cleanupInterval: NodeJS.Timeout | null;
   protected startTime: number;
@@ -62,14 +57,12 @@ export abstract class BaseManager extends withConfigValidation(
   protected configValidator?: ConfigValidator;
 
   constructor(config: BaseManagerConfig, errorHandler?: ErrorHandlerImpl) {
-    super();
+    // 显式注入 ErrorHandler 与错误处理配置，替代原先扫描构造参数的脆弱做法
+    super(errorHandler, config);
     
-    // 使用混入的配置验证和合并功能
+    // 使用基类的配置验证和合并功能
     this.config = this.mergeWithDefaults(config);
     this.validateConfig(this.config);
-    
-    // 初始化错误处理器
-    this.errorHandler = errorHandler || new ErrorHandlerImpl();
     
     this.cleanupInterval = null;
     this.startTime = Date.now();
@@ -82,9 +75,21 @@ export abstract class BaseManager extends withConfigValidation(
     
     // 设置通用事件监听器
     this.setupCommonEventListeners();
-    
-    // 启动定期清理任务
+    // 定期清理任务延迟到 startTimers() 启动，避免仅构造对象就占用定时器
+  }
+
+  /**
+   * 启动管理器定时任务（由 DHTSniffer.start 统一调用）
+   */
+  startTimers(): void {
     this.startPeriodicCleanup();
+  }
+
+  /**
+   * 停止管理器定时任务（由 DHTSniffer.stop 统一调用）
+   */
+  stopTimers(): void {
+    this.stopPeriodicCleanup();
   }
 
   /**
@@ -187,14 +192,23 @@ export abstract class BaseManager extends withConfigValidation(
   protected abstract performCleanup(): void;
 
   /**
+   * 轻量统计（不采集进程内存，供嵌套 stats 使用）
+   */
+  getStatsLite(): ManagerStats {
+    return {
+      uptime: Date.now() - this.startTime,
+      lastCleanupTime: this.lastCleanupTime,
+      cleanupCount: this.cleanupCount
+    };
+  }
+
+  /**
    * 获取统计信息（子类可以扩展）
    */
   getStats(): ManagerStats {
     return {
-      uptime: Date.now() - this.startTime,
-      memoryUsage: this.getMemoryUsage(),
-      lastCleanupTime: this.lastCleanupTime,
-      cleanupCount: this.cleanupCount
+      ...this.getStatsLite(),
+      memoryUsage: this.getMemoryUsage()
     };
   }
 
@@ -252,6 +266,7 @@ export abstract class BaseManager extends withConfigValidation(
       this.cleanupInterval = setInterval(() => {
         this.executeCleanup();
       }, this.config.cleanupInterval);
+      this.cleanupInterval.unref?.();
     } catch (error) {
       this.handleError('startPeriodicCleanup', error);
     }

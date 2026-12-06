@@ -116,6 +116,10 @@ export interface MetadataManagerConfig {
   requestTimeout?: number;
   enableMemoryOptimization?: boolean;
   memoryCleanupThreshold?: number;
+  /** 是否拒绝连接私网/回环地址，默认 false */
+  blockPrivateAddresses?: boolean;
+  /** 已抓取 infoHash 的持久化文件路径（可选） */
+  fetchedInfoHashStorePath?: string;
 }
 
 // 导入Peer类型
